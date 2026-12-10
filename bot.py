@@ -89,8 +89,10 @@ HELP = (
 # =========================================================
 
 FORMAT_GUIDE = """قالب خروجی (دقیقاً رعایت شود):
-- خط اول: # هوک | برچسب
-  (هوک همان تیتر یا جمله اول است؛ برچسب یک یا دو کلمه است مثل آموزشی، انگیزشی، مالی)
+- خط اول: # متن واقعی هوک | برچسب
+  مثال: # چرا مغزت برای امنیت دروغ می‌گوید؟ | روانشناسی
+  (هوک همان تیتر یا جمله اول است؛ برچسب یک یا دو کلمه است مثل آموزشی، انگیزشی، مالی.
+  هرگز خود کلمه‌های «هوک» یا «برچسب» را ننویس؛ به‌جای آن‌ها متن واقعی بنویس.)
 - هر خط بعدی یک صحنه است. اگر عنوان کوتاه مناسب وجود دارد به شکل «عنوان :: متن صحنه» بنویس
   و اگر عنوان لازم نیست فقط متن صحنه را بنویس.
 - عنوان صحنه حداکثر سه کلمه است و از کلمات خود متن ساخته می‌شود.
@@ -325,6 +327,22 @@ def polish_script(script):
         else:
             out.append(ensure_end(fix_persian(line)))
     return "\n".join(out) + "\n"
+
+
+PLACEHOLDERS = {norm(x) for x in ("هوک", "hook", "تیتر", "عنوان", "برچسب", "هوک من", "تیتر اصلی")}
+
+
+def fix_placeholder_hook(script):
+    """If the AI copied the template word ("هوک" / "برچسب") instead of a real hook, use the first sentence."""
+    hook, tag, scenes = hook_and_scenes(script)
+    if hook.strip() and norm(hook) not in PLACEHOLDERS:
+        return script
+    if not scenes:
+        return script
+    first = scenes[0].split("::", 1)[1].strip() if "::" in scenes[0] else scenes[0]
+    new = (sentences_of(first) or [first])[0].rstrip(".،").strip()
+    tag = "" if (not tag or norm(tag) in PLACEHOLDERS) else tag
+    return f"# {new} | {tag or 'آموزشی'}\n" + "\n".join(scenes) + "\n"
 
 
 def auto_format(text):
@@ -562,6 +580,7 @@ def on_text(message, update_id):
 
     # if the AI shortens or breaks the text, the author's own text is formatted locally
     script = edited if edited else auto_format(text)
+    script = fix_placeholder_hook(script)
 
     if not script.strip():
         say("نتونستم متن رو آماده کنم. لطفاً متن رو دوباره بفرست.", **reply_to)
