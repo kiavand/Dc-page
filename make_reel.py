@@ -1,12 +1,24 @@
-"""Persian Reel builder v8.0 (Dynamic Accents, Tick/Cross Symbols & Expressive Wolf Rig).
+"""Persian explainer-Reel builder v7 - "Mr. Estemrar's Wolf" (black stage, white line-art scenes).
 
-Input file (input.txt):
-  # hook | tag
-  [visual | wolf | dir] تیتر کوتاه :: متن کامل گفتار
+Look (copied from the reference video): pure black stage, one dashed ground line, a small white pill title per
+scene, minimal white line-art diagrams (compare cards, check-lists, big counters, growth graphs, stairs, bars,
+crowds, timelines, loops ...) that pop / draw in exactly when the narrator says the matching sentence, and ONE
+recurring character (the wolf in the black suit) who stands on the ground line and reacts in a new pose.
+
+Input  : a storyboard JSON (made by bot.py) -> see normalize_story() for the schema.
+Usage  : python make_reel.py job.json out/reel.mp4
+Output : reel.mp4 (1080x1920, 30 fps) in the given folder.
+Voice  : Gemini TTS (Algenib), one request per reel, cached; stops + notifies when the free quota ends.
+Render : every scene is an HTML page with a deterministic seek(t) animation; Chromium (Playwright) screenshots
+         the frames, ffmpeg adds voice + sound design.  Identical frames are rendered only once.
+
+Env knobs: WOLF_H (character height px, default 300), REEL_FPS (30), SUBTITLES=1 (boxless captions under the
+           ground line), RENDER_WORKERS (3), TTS_CACHE=0, GEMINI_TTS_STYLE.
 """
 import array
 import asyncio
 import base64
+import bisect
 import hashlib
 import html
 import io
@@ -15,59 +27,70 @@ import math
 import os
 import random
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
+import time
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
 import wave
 from pathlib import Path
 
+# Shared User-Agent used by bot.py for reliable Telegram/API requests.
 UA = ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/124.0 Safari/537.36")
 
-W, H, FPS = 1080, 1920, 30
-SAFE_TOP = 260
-SAFE_SIDE = 76
-MAX_CHARS = 72
-OPENING_LEAD = 0.25
-COVER_PAUSE = 0.35
-COVER_MIN = 1.8
-SCENE_PAUSE = 0.35
-END_PAUSE = 0.40
-XFADE = 0.25
+# ------------------------------------------------------------------ config
+W, H = 1080, 1920
+FPS = int(os.environ.get("REEL_FPS", "30") or 30)
+GROUND = 1500                         # y of the dashed ground line (the wolf's feet)
+ZONE_TOP, ZONE_BOTTOM = 430, 1190     # free area for diagrams (title pill sits above, wolf below)
+WOLF_H = int(os.environ.get("WOLF_H", "300") or 300)   # reference character is ~14% of the frame height
+SUBTITLES = os.environ.get("SUBTITLES", "0").strip() == "1"
+RENDER_WORKERS = int(os.environ.get("RENDER_WORKERS", "3") or 3)
+
+OPENING_LEAD = 0.25               # silence before the very first word
+PAUSE_SENT = 0.38                 # pause after . ! ? ...
+PAUSE_CLAUSE = 0.16               # pause after ، ؛ :
+PAUSE_CONT = 0.10                 # pause when a sentence continues
+SCENE_PAUSE = 0.45                # pause at the end of each scene (the exit animation lives here)
+END_PAUSE = 0.50
+EXIT_T = 0.28                     # every element fades out during the last EXIT_T seconds of its scene
+MIN_SCENE = 2.6                   # a scene lasts at least this long (s)
+MUSIC_VOLUME = 0.12
+SFX = True
+BED = True
+BED_VOLUME = 0.40
+SFX_VOLUME = 0.14
+CRF_FINAL, PRESET_FINAL = 17, "veryfast"
 
 GEMINI_MODEL = "gemini-3.8-flash-tts"
 GEMINI_VOICE = "Algenib"
-GEMINI_STYLE = "Say in a friendly, warm, confident and natural tone, in Iranian Persian (fa-IR)."
+GEMINI_STYLE = "Say in a friendly, warm and natural tone, in Iranian Persian (fa-IR)."
 TTS_CACHE = os.environ.get("TTS_CACHE", "1") != "0"
-BED_VOLUME = 0.32
-SFX_VOLUME = 0.14
-CRF_FINAL, PRESET_FINAL = 19, "medium"
+HOOK_SPEAK = True
 
-BRAND_NAME = "آقای استمرار | Mr.Continuity"
-CTA_SPEECH = "اگه برات مفید بود، ذخیره کن و برای دوستت بفرست."
+BRAND_NAME = "آقای استمرار"
+SLOGAN = "با آقای استمرار، انگیزه بساز"
+CTA_ITEMS = (("user_plus", "فالو کن"), ("bookmark", "ذخیره کن"), ("send", "برای دوستت بفرست"))
+CTA_SPEECH = "اگه به دردت خورد، ذخیره کن و برای دوستت بفرست."
+TEASER = "تا آخر ببین"
 
 FONT_LINK = ('<link rel="preconnect" href="https://fonts.googleapis.com">'
              '<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>'
-             '<link href="https://fonts.googleapis.com/css2?family=Lalezar&family=Vazirmatn:wght@400;600;700;800;900'
+             '<link href="https://fonts.googleapis.com/css2?family=Vazirmatn:wght@400;600;700;800;900'
              '&display=swap" rel="stylesheet">')
-FONT = "'Vazirmatn','Tahoma','DejaVu Sans',sans-serif"
-DISPLAY = "'Lalezar','Vazirmatn','Tahoma','DejaVu Sans',sans-serif"
+FONT = "'Vazirmatn','Estedad','Tahoma','DejaVu Sans',sans-serif"
+FONT_RENDERING = ("font-kerning:normal;font-feature-settings:'kern' 1,'liga' 1,'calt' 1;"
+                  "font-synthesis:none;text-rendering:optimizeLegibility;")
 
+# ------------------------------------------------------------------ text
 MARKS = re.compile("[\u064B-\u065F\u0670\u0640\u06D6-\u06ED]")
 ZW = "\u200c"
 PER = "\u0600-\u06FF"
-
-# Dynamic color accents for rich, high-contrast minimalist scenes
-ACCENT_CYCLE = [
-    {"accent": "#F59E0B", "soft": "rgba(245,158,11,0.22)", "ok": "#10B981", "bad": "#EF4444"},
-    {"accent": "#38BDF8", "soft": "rgba(56,189,248,0.22)", "ok": "#22C55E", "bad": "#F43F5E"},
-    {"accent": "#A855F7", "soft": "rgba(168,85,247,0.22)", "ok": "#10B981", "bad": "#EF4444"},
-    {"accent": "#10B981", "soft": "rgba(16,185,129,0.22)", "ok": "#34D399", "bad": "#F43F5E"},
-    {"accent": "#FB7185", "soft": "rgba(251,113,133,0.22)", "ok": "#22C55E", "bad": "#EF4444"},
-]
 
 
 def strip_marks(s):
@@ -79,14 +102,16 @@ def norm(s):
 
 
 def fix_persian(s):
+    """Standard Persian typography: ی/ک, نیم‌فاصله, punctuation, digits."""
     s = (s or "").replace("ي", "ی").replace("ك", "ک")
     s = re.sub(r"[ \t]+", " ", s).strip()
-    s = re.sub(rf"(?<![{PER}])(ن?می) (?=[{PER}])", rf"\1{ZW}", s)
-    s = re.sub(rf"(?<![{PER}])(بی) (?=[{PER}]{{2,}})", rf"\1{ZW}", s)
-    s = re.sub(rf"(?<=[{PER}]) (ها|های|هایی|هایش|هایت|هایم|هایمان|هایتان|هایشان)(?![{PER}])", rf"{ZW}\1", s)
-    s = re.sub(rf"(?<=ه) (ام|ات|اش|ایم|اید|اند)(?![{PER}])", rf"{ZW}\1", s)
-    s = re.sub(rf"(?<=[{PER}]) (تر|ترین)(?![{PER}])", rf"{ZW}\1", s)
-    s = re.sub(rf"(?<=[{PER}]) ی(?![{PER}])", f"{ZW}ی", s)
+    s = re.sub(rf"(?<![{PER}])(ن?می) (?=[{PER}])", rf"\1{ZW}", s)            # می‌کند
+    s = re.sub(rf"(?<![{PER}])(بی) (?=[{PER}]{{2,}})", rf"\1{ZW}", s)          # بی‌نقص
+    s = re.sub(rf"(?<=[{PER}]) (ها|های|هایی|هایش|هایت|هایم|هایمان|هایتان|هایشان)(?![{PER}])",
+               rf"{ZW}\1", s)                                                   # هزینه‌هایش
+    s = re.sub(rf"(?<=ه) (ام|ات|اش|ایم|اید|اند)(?![{PER}])", rf"{ZW}\1", s)     # داشته‌اند
+    s = re.sub(rf"(?<=[{PER}]) (تر|ترین)(?![{PER}])", rf"{ZW}\1", s)           # بزرگ‌تر
+    s = re.sub(rf"(?<=[{PER}]) ی(?![{PER}])", f"{ZW}ی", s)                      # همه‌ی ما
     s = re.sub(rf"(?<=[{PER}])\?", "؟", s)
     s = re.sub(rf"(?<=[{PER}]),", "،", s)
     s = re.sub(rf"(?<=[{PER}]);", "؛", s)
@@ -96,823 +121,4060 @@ def fix_persian(s):
 
 
 def clean_display(s):
+    """Subtitle text: no dangling comma/colon/period at the end."""
     return re.sub(r"[\s،,؛;:.\-–—]+$", "", strip_marks(s)).strip()
 
 
-def parse(text):
-    hook, tag, scenes = None, None, []
-    for raw in text.splitlines():
-        line = fix_persian(raw.strip())
-        if not line:
-            continue
-        if line.startswith("#") and hook is None:
-            hook = line.lstrip("#").strip()
-            if "|" in hook:
-                hook, tag = [x.strip() for x in hook.split("|", 1)]
-            continue
 
-        visual, wolf, pdir = "stat", "happy", "up"
-        m = re.match(r"^\[([^\]]+)\]\s*(.*)$", line)
-        if m:
-            parts = [p.strip().lower() for p in m.group(1).split("|")]
-            if parts and parts[0]:
-                visual = parts[0]
-            if len(parts) > 1 and parts[1]:
-                wolf = parts[1]
-            if len(parts) > 2 and parts[2]:
-                pdir = parts[2]
-            line = m.group(2).strip()
-
-        title, body = "", line
-        if "::" in line:
-            title, body = [x.strip() for x in line.split("::", 1)]
-        if not title:
-            title = " ".join(clean_display(body).split()[:3])
-        scenes.append({"title": title, "text": body, "visual": visual, "wolf": wolf, "dir": pdir})
-
-    if hook is None and scenes:
-        hook = re.split(r"[.؟?!]", scenes[0]["text"])[0].strip()
-    return hook or "آقای استمرار", tag, scenes
+_GEMINI_API = "https://generativelanguage.googleapis.com/v1beta/models"
+TTS_CACHE_DIR = Path(os.environ.get("TTS_CACHE_DIR") or (Path(__file__).resolve().parent / ".tts_cache"))
+TTS_STATE_DIR = Path(os.environ.get("TTS_STATE_DIR") or "state")   # committed by the workflow
+TTS_NOTICE_HOURS = 6              # same Telegram notice is repeated at most this often (bot runs every 5 min)
+TTS_CACHE_DAYS = 14               # cached sentences unused for this long are deleted
+_TTS_PRUNED = False
+_TTS_RECOVERED = False
 
 
-# ------------------------------------------------------------------ Gemini TTS
 class TTSQuotaExhausted(RuntimeError):
-    pass
+    """Free quota is used up (or the rate limit will not clear soon): generation must stop."""
 
 
 class TTSConfigError(RuntimeError):
-    pass
+    """Missing / invalid GEMINI_API_KEY or unknown model: retrying will not help."""
 
 
-EXIT_QUOTA, EXIT_CONFIG = 3, 4
+EXIT_QUOTA, EXIT_CONFIG = 3, 4                        # process exit codes, read by bot.py
 
 
-def notify_telegram(text):
+class _RateLimited(Exception):
+    def __init__(self, exhausted, retry, detail):
+        super().__init__(detail)
+        self.exhausted, self.retry = exhausted, retry
+
+
+# ---- Telegram notices (deduplicated, because a pending job is retried every 5 minutes)
+def _notice_path():
+    return TTS_STATE_DIR / "tts_notices.json"
+
+
+def _load_notices():
+    try:
+        return json.loads(_notice_path().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def _save_notices(data):
+    try:
+        TTS_STATE_DIR.mkdir(parents=True, exist_ok=True)
+        _notice_path().write_text(json.dumps(data), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def notify_telegram(key, text):
     token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
     chat = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
     if not token or not chat:
         return
+    data = _load_notices()
+    now = time.time()
+    if now - float(data.get(key, 0)) < TTS_NOTICE_HOURS * 3600:
+        return
+    req = urllib.request.Request(
+        f"https://api.telegram.org/bot{token}/sendMessage",
+        data=json.dumps({"chat_id": chat, "text": text}).encode("utf-8"),
+        headers={"Content-Type": "application/json", "User-Agent": UA}, method="POST")
     try:
-        data = urllib.parse.urlencode({"chat_id": chat, "text": text[:3900]}).encode("utf-8")
-        req = urllib.request.Request(f"https://api.telegram.org/bot{token}/sendMessage", data=data)
-        urllib.request.urlopen(req, timeout=20).read()
-    except Exception:
-        pass
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            resp.read()
+    except Exception as exc:                      # never print the exception: the URL contains the bot token
+        print(f"[TTS] Telegram notice failed ({type(exc).__name__}).", flush=True)
+        return
+    data[key] = now
+    _save_notices(data)
 
 
+def _clear_notice(key):
+    data = _load_notices()
+    if key in data:
+        data.pop(key)
+        _save_notices(data)
+
+
+# ---- Gemini request
 def _pcm_to_wav(raw, mime=""):
+    """Gemini returns raw 16-bit PCM (24 kHz mono); wrap it in a WAV header (WAV is passed through)."""
     if raw[:4] == b"RIFF":
         return raw
     m = re.search(r"rate=(\d+)", mime or "")
-    rate = int(m.group(1)) if m else 24000
     buf = io.BytesIO()
     with wave.open(buf, "wb") as wf:
         wf.setnchannels(1)
         wf.setsampwidth(2)
-        wf.setframerate(rate)
+        wf.setframerate(int(m.group(1)) if m else 24000)
         wf.writeframes(raw)
     return buf.getvalue()
 
 
+def _quota_info(body):
+    """Read a 429 body -> (exhausted, retry_seconds). Per-minute limits clear soon; daily/zero quota does not."""
+    try:
+        err = json.loads(body).get("error", {})
+    except ValueError:
+        return True, None
+    retry, daily = None, False
+    for det in err.get("details", []):
+        kind = str(det.get("@type", ""))
+        if kind.endswith("RetryInfo"):
+            m = re.match(r"([\d.]+)s", str(det.get("retryDelay", "")))
+            if m:
+                retry = float(m.group(1))
+        if kind.endswith("QuotaFailure"):
+            for v in det.get("violations", []):
+                if "PerDay" in str(v.get("quotaId", "")) or "PerDay" in str(v.get("quotaMetric", "")):
+                    daily = True
+    return (daily or retry is None or retry > 90), retry
+
+
 def _gemini_request(text, api_key):
-    url = (f"https://generativelanguage.googleapis.com/v1beta/models/"
-           f"{GEMINI_MODEL}:generateContent?key={urllib.parse.quote(api_key)}")
-    payload = json.dumps({
-        "contents": [{"parts": [{"text": f"{GEMINI_STYLE}\n\n{text}"}]}],
+    style = os.environ.get("GEMINI_TTS_STYLE", "").strip() or GEMINI_STYLE
+    prompt = ("Generate speech from the transcript below. Read the transcript exactly, without adding, "
+              "removing or changing any word. Do not read the director's notes aloud. Leave a natural short pause "
+              "at every line break and a slightly longer one at every blank line.\n\n"
+              f"### DIRECTOR'S NOTES\n{style}\n\n### TRANSCRIPT\n{text}")
+    payload = {
+        "contents": [{"parts": [{"text": prompt}]}],
         "generationConfig": {
             "responseModalities": ["AUDIO"],
             "speechConfig": {"voiceConfig": {"prebuiltVoiceConfig": {"voiceName": GEMINI_VOICE}}},
         },
-    }).encode("utf-8")
-    req = urllib.request.Request(url, data=payload,
-                                 headers={"Content-Type": "application/json", "User-Agent": UA})
+    }
+    req = urllib.request.Request(
+        f"{_GEMINI_API}/{GEMINI_MODEL}:generateContent",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json", "x-goog-api-key": api_key},
+        method="POST")
     try:
-        with urllib.request.urlopen(req, timeout=180) as r:
-            data = json.loads(r.read().decode("utf-8"))
+        with urllib.request.urlopen(req, timeout=300) as resp:
+            result = json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as e:
-        body = e.read().decode("utf-8", "ignore")
-        if e.code == 429 or "RESOURCE_EXHAUSTED" in body:
-            notify_telegram("⛔ سهمیه روزانه صدای Gemini TTS تمام شد. ساخت ویدیوها موقتاً متوقف شد.")
-            raise TTSQuotaExhausted("Gemini TTS quota exhausted")
-        if e.code in (401, 403):
-            notify_telegram("⛔ کلید GEMINI_API_KEY نامعتبر است.")
-            raise TTSConfigError("Invalid GEMINI_API_KEY")
-        raise RuntimeError(f"Gemini TTS HTTP {e.code}: {body[:200]}")
+        body = e.read().decode("utf-8", "replace")
+        if e.code == 429:
+            exhausted, retry = _quota_info(body)
+            raise _RateLimited(exhausted, retry, body[:200]) from None
+        if e.code in (400, 401, 403, 404):
+            raise TTSConfigError(f"Gemini HTTP {e.code}: {body[:300]}") from None
+        raise RuntimeError(f"HTTP {e.code}: {body[:200]}") from None
 
-    for cand in data.get("candidates") or []:
-        for part in (cand.get("content") or {}).get("parts") or []:
+    for cand in result.get("candidates", []):
+        for part in cand.get("content", {}).get("parts", []):
             inline = part.get("inlineData") or part.get("inline_data")
             if inline and inline.get("data"):
-                return _pcm_to_wav(base64.b64decode(inline["data"]),
-                                   inline.get("mimeType") or inline.get("mime_type") or "")
-    raise RuntimeError("Gemini TTS returned no audio")
+                wav = _pcm_to_wav(base64.b64decode(inline["data"]),
+                                  inline.get("mimeType") or inline.get("mime_type") or "")
+                with wave.open(io.BytesIO(wav), "rb") as wf:
+                    secs = wf.getnframes() / float(wf.getframerate())
+                if len(wav) < 1024 or secs < 0.1:
+                    raise RuntimeError("Gemini returned too-short audio")
+                return wav
+    reason = (result.get("promptFeedback") or {}).get("blockReason")
+    raise RuntimeError(f"Gemini returned no audio (blockReason={reason})")
+
+
+def _prune_cache():
+    global _TTS_PRUNED
+    if _TTS_PRUNED:
+        return
+    _TTS_PRUNED = True
+    limit = time.time() - TTS_CACHE_DAYS * 86400
+    try:
+        for f in [*TTS_CACHE_DIR.glob("*.wav"), *TTS_CACHE_DIR.glob("img_*.jpg")]:
+            if f.stat().st_mtime < limit:
+                f.unlink(missing_ok=True)
+    except OSError:
+        pass
 
 
 async def synth(text):
+    """WAV bytes for `text` (Gemini 3.8 Flash TTS, voice Algenib, friendly Persian), cached on disk."""
+    global _TTS_RECOVERED
+    text = (text or "").strip()
+    if not text:
+        raise ValueError("TTS received empty text.")
+
+    # 1) cache first: an identical sentence is never requested twice
+    style = os.environ.get("GEMINI_TTS_STYLE", "").strip() or GEMINI_STYLE
+    cache_file = None
+    if TTS_CACHE:
+        key = hashlib.sha1("\x00".join([GEMINI_MODEL, GEMINI_VOICE, style, text]).encode("utf-8")).hexdigest()
+        cache_file = TTS_CACHE_DIR / f"{key}.wav"
+        _prune_cache()
+        if cache_file.exists() and cache_file.stat().st_size >= 1024:
+            os.utime(cache_file)                     # keep recently used entries
+            return cache_file.read_bytes()
+
+    # 2) request
     api_key = os.environ.get("GEMINI_API_KEY", "").strip()
     if not api_key:
-        raise TTSConfigError("Missing GEMINI_API_KEY")
-    cache_dir = Path(os.environ.get("TTS_CACHE_DIR", ".tts_cache"))
-    cache_dir.mkdir(parents=True, exist_ok=True)
-    key = hashlib.sha256(f"{GEMINI_MODEL}|{GEMINI_VOICE}|{text}".encode("utf-8")).hexdigest()[:24]
-    cached = cache_dir / f"{key}.wav"
-    if TTS_CACHE and cached.exists() and cached.stat().st_size > 800:
-        return cached.read_bytes()
-    wav = await asyncio.to_thread(_gemini_request, text, api_key)
-    if TTS_CACHE:
-        cached.write_bytes(wav)
+        notify_telegram("config", "❌ کلید GEMINI_API_KEY تنظیم نشده؛ تولید صدا انجام نشد.")
+        raise TTSConfigError("GEMINI_API_KEY is missing")
+
+    wav = None
+    for attempt in range(1, 4):
+        try:
+            wav = await asyncio.to_thread(_gemini_request, text, api_key)
+            break
+        except _RateLimited as rl:
+            if rl.exhausted or attempt == 3:
+                print("[TTS] Gemini quota exhausted - generation stopped.", flush=True)
+                notify_telegram(
+                    "quota",
+                    "⚠️ سهمیه‌ی رایگان Gemini TTS تمام شد و تولید ریل متوقف شد.\n"
+                    "ادامه‌ی تولید پولی فقط با فعال کردن پرداخت (Billing) برای پروژه‌ی این کلید در "
+                    "Google AI Studio انجام می‌شود.")
+                raise TTSQuotaExhausted("Gemini TTS free quota exhausted") from None
+            wait = min((rl.retry or 30) + 1, 90)
+            print(f"[TTS] Gemini per-minute limit - waiting {wait:.0f}s...", flush=True)
+            await asyncio.sleep(wait)
+        except TTSConfigError as exc:
+            print(f"[TTS] {str(exc)[:200]}", flush=True)
+            notify_telegram("config", "❌ مشکل در کلید یا مدل Gemini TTS؛ تولید صدا متوقف شد. "
+                                      "GEMINI_API_KEY را بررسی کن.")
+            raise
+        except Exception as exc:
+            print(f"[TTS] Gemini attempt {attempt}/3 failed: {type(exc).__name__}: {str(exc)[:200]}", flush=True)
+            if attempt == 3:
+                raise RuntimeError(f"Gemini TTS failed after 3 attempts: {exc}") from exc
+            await asyncio.sleep(2 ** attempt)
+
+    if not _TTS_RECOVERED:                           # a request worked -> allow a fresh notice next time
+        _TTS_RECOVERED = True
+        _clear_notice("quota")
+        _clear_notice("config")
+    if cache_file is not None:
+        try:
+            TTS_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+            cache_file.write_bytes(wav)
+        except OSError:
+            pass
     return wav
+
+
+async def tts(text, out_wav):
+    """One sentence -> WAV file (used when a chunk has no part of the whole-reel narration)."""
+    Path(out_wav).write_bytes(await synth(text))
+
+
+# ------------------------------------------------------------------ one request per reel
+# The whole narration is spoken in ONE request (1 request per reel instead of one per sentence), so the
+# voice, pace and emotion stay continuous. The audio is then cut back into the on-screen sentence chunks by
+# lining the cuts up with the real pauses in the audio (dynamic programming: cut on quiet moments, keep each
+# piece close to the length its text should take). Set TTS_MODE=sentence to go back to one request per sentence.
+TTS_MODE = os.environ.get("TTS_MODE", "reel").strip().lower()
+_VOICE_PARTS = {}                 # (scene index, chunk index) -> WAV bytes of that chunk
 
 
 def _wav_samples(wav_bytes):
     with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
-        rate = wf.getframerate()
-        ch = wf.getnchannels()
+        rate, ch, width = wf.getframerate(), wf.getnchannels(), wf.getsampwidth()
         raw = wf.readframes(wf.getnframes())
-    a = array.array("h")
-    a.frombytes(raw[:len(raw) - len(raw) % 2])
+    if width != 2:
+        raise RuntimeError("Unexpected WAV sample width")
+    s = array.array("h")
+    s.frombytes(raw)
+    if sys.byteorder == "big":
+        s.byteswap()
     if ch > 1:
-        a = array.array("h", (sum(a[i:i + ch]) // ch for i in range(0, len(a) - ch + 1, ch)))
-    return a, rate
+        s = s[::ch]
+    return s, rate
 
 
 def _envelope_db(s, rate, hop):
-    env = []
-    for i in range(0, max(1, len(s) - hop), hop):
-        w = s[i:i + hop]
-        rms = math.sqrt(sum(x * x for x in w) / len(w)) if w else 0.0
-        env.append(20.0 * math.log10(rms / 32768.0 + 1e-9))
-    return env
+    n = max(int(rate * hop), 1)
+    out = []
+    for i in range(0, len(s) - n + 1, n):
+        ss = sum(x * x for x in s[i:i + n]) / n
+        out.append(10.0 * math.log10(ss + 1.0))
+    return out
 
 
-def split_narration(wav, texts):
-    if len(texts) <= 1:
-        return [wav]
-    s, rate = _wav_samples(wav)
-    hop = max(1, int(rate * 0.01))
-    env = _envelope_db(s, rate, hop)
-    total_frames = len(env)
-    weights = [max(1, len(strip_marks(t))) for t in texts]
-    tot_w = sum(weights)
+def _align_cuts(env, hop, weights, strong):
+    """Cut times (N-1) that split the audio into N pieces: on quiet moments, with piece lengths that follow the
+    text weights. Returns None if no consistent solution exists (caller falls back to proportional cuts)."""
+    N = len(weights)
+    if N <= 1:
+        return []
+    n = len(env)
+    ref = sorted(env)[int(0.9 * (n - 1))]
+    r = [e - ref for e in env]
+    loud = [x > -25 for x in r]
+    first = next((i for i in range(n - 2) if loud[i] and loud[i + 1] and loud[i + 2]), 0)
+    last = next((i for i in range(n - 1, 1, -1) if loud[i] and loud[i - 1] and loud[i - 2]), n - 1)
+    t0, t1 = first * hop, (last + 1) * hop
+    span = max(t1 - t0, 0.5)
+    sm = []
+    for i in range(n):
+        w = r[max(i - 2, 0):i + 3]
+        sm.append(sum(w) / len(w))
 
-    cuts = []
-    acc = 0
-    for w in weights[:-1]:
-        acc += w
-        target = int(total_frames * (acc / tot_w))
-        lo = max(10, target - int(1.2 / 0.01))
-        hi = min(total_frames - 10, target + int(1.2 / 0.01))
-        if hi <= lo:
-            best = max(0, min(total_frames - 1, target))
+    cands = {}                                         # frame -> silence length (s)
+    i = 0
+    while i < n:                                       # real pauses
+        if r[i] < -28:
+            j = i
+            while j < n and r[j] < -28:
+                j += 1
+            if (j - i) * hop >= 0.10 and t0 < i * hop and j * hop < t1:
+                cands[(i + j) // 2] = (j - i) * hop
+            i = j
         else:
-            best = min(range(lo, hi), key=lambda idx: env[idx])
-        cuts.append(best * 0.01)
+            i += 1
+    for i in range(3, n - 3):                          # quiet dips inside speech
+        if i not in cands and t0 < i * hop < t1 and sm[i] <= sm[i - 1] and sm[i] < sm[i + 1]:
+            cands[i] = 0.0
+    step = max(int(0.25 / hop), 1)
+    for i in range(int(t0 / hop) + step, int(t1 / hop), step):   # grid, so a cut always exists
+        cands.setdefault(i, 0.0)
+    frames = sorted(cands)
+    times = [f * hop for f in frames]
+    pen = [min(max((sm[f] + 35.0) / 35.0, 0.0), 1.0) for f in frames]      # 0 = quiet, 1 = loud
+    sil = [cands[f] for f in frames]
+    K = len(frames)
 
-    pts = [0.0] + cuts + [len(s) / rate]
+    total_w = float(sum(weights))
+    exp = [span * w / total_w for w in weights]
+
+    def seg_cost(i, d):
+        dev = (d - exp[i]) / max(exp[i], 0.6)
+        return 1.5 * dev * dev
+
+    def cut_cost(k, s):
+        reward = (0.4 + 0.6 * s) * min(sil[k], 0.6) / 0.6
+        return 0.7 * pen[k] - 1.0 * reward
+
+    INF = float("inf")
+    prev_t, prev_c, prev_k = [t0], [0.0], [-1]
+    back = []
+    for i in range(1, N):                              # choose cut i (end of piece i-1)
+        lo_d, hi_d = 0.15, 3.5 * exp[i - 1] + 1.0
+        cur_t, cur_c, cur_k, bk = [], [], [], {}
+        for k in range(K):
+            tk = times[k]
+            lo = bisect.bisect_left(prev_t, tk - hi_d)
+            hi = bisect.bisect_right(prev_t, tk - lo_d)
+            best, arg = INF, None
+            for j in range(lo, hi):
+                c = prev_c[j] + seg_cost(i - 1, tk - prev_t[j])
+                if c < best:
+                    best, arg = c, j
+            if arg is not None:
+                cur_t.append(tk)
+                cur_c.append(best + cut_cost(k, strong[i - 1]))
+                cur_k.append(k)
+                bk[k] = prev_k[arg]
+        if not cur_k:
+            return None
+        back.append(bk)
+        prev_t, prev_c, prev_k = cur_t, cur_c, cur_k
+    best, arg = INF, None
+    for j in range(len(prev_t)):
+        d = t1 - prev_t[j]
+        if d < 0.15:
+            continue
+        c = prev_c[j] + seg_cost(N - 1, d)
+        if c < best:
+            best, arg = c, prev_k[j]
+    if arg is None:
+        return None
+    cuts = [arg]
+    for layer in range(N - 1, 1, -1):
+        arg = back[layer - 1][arg]
+        cuts.append(arg)
+    cuts.reverse()
+    return [times[k] for k in cuts], [sil[k] for k in cuts]
+
+
+def _align_hier(env, hop, base, kinds):
+    """Two stages: (1) cut the audio into sentences on the long, reliable pauses; (2) inside every sentence, place
+    the remaining cuts using that sentence's own speaking speed. Returns (cut times, silence lengths) or None."""
+    N = len(base)
+    if N <= 1:
+        return [], []
+    weights = [base[i] + 5.0 * kinds[i] for i in range(N)]
+    groups, a = [], 0
+    for i in range(N - 1):
+        if kinds[i] >= 1.0:
+            groups.append((a, i + 1))
+            a = i + 1
+    groups.append((a, N))
+    total = len(env) * hop
+    gcuts, gsils = [], []
+    if len(groups) > 1:
+        res = _align_cuts(env, hop, [sum(weights[x:y]) for x, y in groups], [1.0] * (len(groups) - 1))
+        if res is None:
+            return None
+        gcuts, gsils = res
+    bounds = [0.0] + gcuts + [total]
+    cuts, sils = [], []
+    for gi, (x, y) in enumerate(groups):
+        if gi > 0:
+            cuts.append(bounds[gi])
+            sils.append(gsils[gi - 1])
+        if y - x < 2:
+            continue
+        w = [base[i] + 5.0 * kinds[i] for i in range(x, y - 1)] + [base[y - 1]]
+        sub = env[int(bounds[gi] / hop):int(bounds[gi + 1] / hop)]
+        res = _align_cuts(sub, hop, w, kinds[x:y - 1]) if len(sub) > 20 else None
+        if res is None:                                # proportional inside this sentence
+            dur, acc, tw = bounds[gi + 1] - bounds[gi], 0.0, float(sum(w))
+            sc, ss = [], []
+            for v in w[:-1]:
+                acc += v
+                sc.append(dur * acc / tw)
+                ss.append(0.0)
+        else:
+            sc, ss = res
+        cuts += [bounds[gi] + c for c in sc]
+        sils += ss
+    return cuts, sils
+
+
+def _split_wav(s, rate, cut_times):
+    pts = [0] + [int(t * rate) for t in cut_times] + [len(s)]
     parts = []
     for a, b in zip(pts, pts[1:]):
-        seg = s[int(a * rate):int(b * rate)]
         buf = io.BytesIO()
         with wave.open(buf, "wb") as wf:
             wf.setnchannels(1)
             wf.setsampwidth(2)
             wf.setframerate(rate)
-            wf.writeframes(seg.tobytes())
+            wf.writeframes(s[a:b].tobytes())
         parts.append(buf.getvalue())
     return parts
 
 
-def num_to_words_fa(n):
-    if n < 0:
-        return "منفی " + num_to_words_fa(-n)
-    ones = ["", "یک", "دو", "سه", "چهار", "پنج", "شش", "هفت", "هشت", "نه",
-            "ده", "یازده", "دوازده", "سیزده", "چهارده", "پانزده", "شانزده", "هفده", "هجده", "نوزده"]
-    tens = ["", "", "بیست", "سی", "چهل", "پنجاه", "شصت", "هفتاد", "هشتاد", "نود"]
-    hundreds = ["", "صد", "دویست", "سیصد", "چهارصد", "پانصد", "ششصد", "هفتصد", "هشتصد", "نهصد"]
-    if n == 0:
-        return "صفر"
-    if n < 20:
-        return ones[n]
-    if n < 100:
-        return tens[n // 10] + (" و " + ones[n % 10] if n % 10 else "")
-    if n < 1000:
-        return hundreds[n // 100] + (" و " + num_to_words_fa(n % 100) if n % 100 else "")
-    for val, name in ((1_000_000_000, "میلیارد"), (1_000_000, "میلیون"), (1000, "هزار")):
-        if n >= val:
-            head = "" if (val == 1000 and n // val == 1) else num_to_words_fa(n // val) + " "
-            return head + name + (" و " + num_to_words_fa(n % val) if n % val else "")
-    return str(n)
+def split_narration(wav, texts, kinds):
+    """texts: spoken text per chunk; kinds: 0 = continues, 0.5 = clause end, 1 = sentence/scene end (for the
+    chunk before the cut). Returns one WAV (bytes) per chunk."""
+    s, rate = _wav_samples(wav)
+    if len(texts) == 1:
+        return [wav]
+    base = [float(max(len(re.sub(r"[\W_]+", "", t)), 1)) for t in texts]
+    hop = 0.01
+    res = _align_hier(_envelope_db(s, rate, hop), hop, base, kinds)
+    if res is None:                                    # proportional fallback
+        total = len(s) / float(rate)
+        weights = [base[i] + 5.0 * kinds[i] for i in range(len(base))]
+        acc, cuts, sils = 0.0, [], []
+        for w in weights[:-1]:
+            acc += w
+            cuts.append(total * acc / sum(weights))
+            sils.append(0.0)
+    else:
+        cuts, sils = res
+    on_pause = sum(1 for x in sils if x >= 0.10)
+    print(f"[TTS] narration {len(s) / float(rate):.1f}s split into {len(texts)} chunks "
+          f"({on_pause}/{len(sils)} cuts on real pauses).", flush=True)
+    return _split_wav(s, rate, cuts)
 
 
-def speakable(text):
-    t = text.translate(str.maketrans("۰۱۲۳۴۵۶۷۸۹", "0123456789"))
-    t = re.sub(r"(\d+)\s*[%٪]", lambda m: num_to_words_fa(int(m.group(1))) + " درصد", t)
-    t = re.sub(r"\b\d{1,12}\b", lambda m: num_to_words_fa(int(m.group(0))), t)
-    return t
 
 
-# ------------------------------------------------------------------ Audio helpers
+# ------------------------------------------------------------------ audio helpers
 def run(cmd):
-    p = subprocess.run([str(x) for x in cmd], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    if p.returncode != 0:
-        raise RuntimeError(f"Command failed: {' '.join(str(x) for x in cmd[:6])}\n{p.stderr[-800:]}")
-    return p.stdout
+    try:
+        subprocess.run(cmd, check=True, capture_output=True)
+    except subprocess.CalledProcessError as e:
+        tail = (e.stderr or b"").decode("utf-8", "replace")[-1500:]
+        raise RuntimeError(f"Command failed: {' '.join(map(str, cmd[:6]))} ...\n{tail}") from e
 
 
 def duration(path):
-    out = run(["ffprobe", "-v", "error", "-show_entries", "format=duration",
-               "-of", "default=noprint_wrappers=1:nokey=1", str(path)])
-    return float(out.strip())
+    r = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration",
+                        "-of", "default=nw=1:nk=1", str(path)],
+                       capture_output=True, text=True, check=True)
+    return float(r.stdout.strip())
+
+
+TRIM = ("silenceremove=start_periods=1:start_threshold=-50dB:start_silence=0.03,areverse,"
+        "silenceremove=start_periods=1:start_threshold=-50dB:start_silence=0.06,areverse")
 
 
 def to_wav(src, dst, pad):
-    run(["ffmpeg", "-y", "-i", str(src),
-         "-af", f"silenceremove=start_periods=1:start_threshold=-42dB:start_duration=0.05,"
-                f"areverse,silenceremove=start_periods=1:start_threshold=-42dB:start_duration=0.08,"
-                f"areverse,apad=pad_dur={pad:.3f}",
-         "-ar", "48000", "-ac", "1", "-c:a", "pcm_s16le", str(dst)])
+    """Trim TTS leading/trailing silence, then add our own punctuation-aware pause."""
+    run(["ffmpeg", "-y", "-i", str(src), "-ar", "44100", "-ac", "2",
+         "-af", f"{TRIM},apad=pad_dur={pad:.3f}", str(dst)])
 
 
 def silence_wav(dst, seconds):
-    run(["ffmpeg", "-y", "-f", "lavfi", "-i", "anullsrc=r=48000:cl=mono",
-         "-t", f"{max(0.02, seconds):.3f}", "-c:a", "pcm_s16le", str(dst)])
+    run(["ffmpeg", "-y", "-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo",
+         "-t", f"{seconds:.3f}", str(dst)])
 
 
 def concat_wavs(paths, dst, d):
-    lst = d / f"cat_{os.urandom(3).hex()}.txt"
-    lines = [f"file '{Path(p).resolve().as_posix()}'" for p in paths]
-    lst.write_text("\n".join(lines), encoding="utf-8")
+    lst = d / (dst.stem + "_list.txt")
+    lst.write_text("".join(f"file '{p}'\n" for p in paths), encoding="utf-8")
     run(["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", str(lst), "-c", "copy", str(dst)])
 
 
+# --- speech preparation: numbers and Latin terms are converted for the voice only ---------------
+SPEECH_LEXICON = {      # Latin / symbol -> how the voice should say it (extend freely)
+    "AI": "ای آی", "ChatGPT": "چت جی پی تی", "GPT": "جی پی تی", "Instagram": "اینستاگرام",
+    "YouTube": "یوتیوب", "Telegram": "تلگرام", "WhatsApp": "واتس اپ", "Google": "گوگل",
+    "SEO": "اس ای او", "CEO": "سی ای او", "KPI": "کی پی آی", "OK": "اوکی", "ok": "اوکی",
+    "online": "آنلاین", "Online": "آنلاین", "offline": "آفلاین", "Mr.Continuity": "آقای استمرار",
+    "BTC": "بیت کوین", "ETH": "اتریوم", "USDT": "تتر", "NFT": "ان اف تی", "VIP": "وی آی پی",
+}
+_ONES = ["صفر", "یک", "دو", "سه", "چهار", "پنج", "شش", "هفت", "هشت", "نه", "ده", "یازده", "دوازده",
+         "سیزده", "چهارده", "پانزده", "شانزده", "هفده", "هجده", "نوزده"]
+_TENS = ["", "", "بیست", "سی", "چهل", "پنجاه", "شصت", "هفتاد", "هشتاد", "نود"]
+_HUND = ["", "صد", "دویست", "سیصد", "چهارصد", "پانصد", "ششصد", "هفتصد", "هشتصد", "نهصد"]
+_SCALE = [(10 ** 12, "تریلیون"), (10 ** 9, "میلیارد"), (10 ** 6, "میلیون"), (10 ** 3, "هزار")]
+
+
+def num_to_words_fa(n):
+    """Integer -> Persian words ('۹۰' -> 'نود', '۱۴۰۳' -> 'هزار و چهارصد و سه')."""
+    if n == 0:
+        return _ONES[0]
+    parts = []
+    for size, name in _SCALE:
+        if n >= size:
+            q, n = divmod(n, size)
+            parts.append(("" if (q == 1 and size == 1000) else num_to_words_fa(q) + " ") + name)
+    if n:
+        h, r = divmod(n, 100)
+        if h:
+            parts.append(_HUND[h])
+        if r:
+            parts.append(_ONES[r] if r < 20 else _TENS[r // 10] + (" و " + _ONES[r % 10] if r % 10 else ""))
+    return " و ".join(parts)
+
+
+def speakable(text):
+    """What the voice should read: digits/percent -> words, Latin terms -> Persian."""
+    t = (text or "").translate(str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789"))
+    for key in sorted(SPEECH_LEXICON, key=len, reverse=True):
+        t = re.sub(rf"(?<![A-Za-z]){re.escape(key)}(?![A-Za-z])", SPEECH_LEXICON[key], t)
+    t = re.sub(r"(?<=\d),(?=\d{3}(?!\d))", "", t)
+
+    def num(m):
+        whole, frac = m.group(1), m.group(2)
+        out = num_to_words_fa(int(whole)) if len(whole) < 15 else whole
+        if frac:
+            out += " ممیز " + " ".join(_ONES[int(c)] for c in frac)
+        return out
+    t = re.sub(r"(\d+)(?:[.٫](\d+))?", num, t)
+    return re.sub(r"\s*[%٪]", " درصد", t)
+
+
+def tts_safe_text(text):
+    """Remove pictographs/emoji and ZWNJ before TTS (TTS may reject emoji)."""
+    kept = [c for c in (text or "") if unicodedata.category(c)[0] in {"L", "N", "M", "P", "Z"}]
+    return re.sub(r"\s+", " ", "".join(kept)).strip()
+
+
+def chunk_pause(chunk, last, final_pause):
+    if last:
+        return final_pause
+    end = strip_marks(chunk).rstrip()[-1:]
+    if end in ".؟?!…":
+        return PAUSE_SENT
+    if end in "،,؛;:":
+        return PAUSE_CLAUSE
+    return PAUSE_CONT
+
+
+async def build_scene_audio(idx, chunks, d, min_total=0.0, final_pause=SCENE_PAUSE, lead=0.0):
+    wavs, timing, t = [], [], 0.0
+    if lead > 0:
+        lead_wav = d / f"a{idx:02d}_lead.wav"
+        silence_wav(lead_wav, lead)
+        wavs.append(lead_wav)
+        t += lead
+    for j, ch in enumerate(chunks):
+        raw_audio = d / f"a{idx:02d}_{j:02d}_raw.wav"
+        wav = d / f"a{idx:02d}_{j:02d}.wav"
+        pause = chunk_pause(ch, j == len(chunks) - 1, final_pause)
+        spoken = tts_safe_text(speakable(ch))
+        if spoken:
+            part = _VOICE_PARTS.get((idx, j))
+            if part is not None:
+                raw_audio.write_bytes(part)
+                if pause == PAUSE_CONT:        # cut inside a sentence: re-join seamlessly, add no gap
+                    pause = 0.0
+            else:
+                await tts(spoken, raw_audio)
+            to_wav(raw_audio, wav, pause)
+        else:
+            silence_wav(wav, pause + 0.6)   # emoji-only chunk: shown, not spoken
+        dur = duration(wav)
+        timing.append((ch, t, t + dur))
+        wavs.append(wav)
+        t += dur
+    if t < min_total:
+        extra = d / f"a{idx:02d}_extra.wav"
+        silence_wav(extra, min_total - t)
+        wavs.append(extra)
+        t = min_total
+    scene_wav = d / f"scene{idx:02d}.wav"
+    concat_wavs(wavs, scene_wav, d)
+    return scene_wav, timing, duration(scene_wav)
+
+
+
+
+# ------------------------------------------------------------------ sound design (no assets needed)
+SR = 44100
+
+
+def _whoosh(rnd, dur=0.42, vol=0.35):
+    n = int(dur * SR)
+    out, lp, slow = [0.0] * n, 0.0, 0.0
+    ks = 1 - math.exp(-2 * math.pi * 180 / SR)
+    for i in range(n):
+        x = i / n
+        a = 1 - math.exp(-2 * math.pi * (260 + 2200 * x) / SR)
+        lp += a * (rnd.uniform(-1, 1) - lp)
+        slow += ks * (lp - slow)
+        out[i] = (lp - slow) * (math.sin(math.pi * x) ** 2) * vol * 3.2
+    return out
+
+
+def _pop(rnd, vol=0.55):
+    n = int(0.11 * SR)
+    return [(math.sin(2 * math.pi * 1500 * (i / SR)) * math.exp(-(i / SR) * 70)
+             + rnd.uniform(-1, 1) * math.exp(-(i / SR) * 400) * 0.35) * vol for i in range(n)]
+
+
+def _impact(rnd, vol=0.6):
+    n = int(0.9 * SR)
+    out, lp = [0.0] * n, 0.0
+    for i in range(n):
+        t = i / SR
+        lp += 0.05 * (rnd.uniform(-1, 1) - lp)
+        out[i] = (math.sin(2 * math.pi * 52 * t) * math.exp(-t * 4.5) * 0.9
+                  + math.sin(2 * math.pi * 118 * t) * math.exp(-t * 9) * 0.35
+                  + lp * math.exp(-t * 14) * 1.4) * vol
+    return out
+
+
+def _ding(vol=0.5):
+    n = int(1.4 * SR)
+    return [(math.sin(2 * math.pi * 1318.5 * (i / SR)) + 0.5 * math.sin(2 * math.pi * 1975.5 * (i / SR))
+             + 0.25 * math.sin(2 * math.pi * 2637 * (i / SR))) * math.exp(-(i / SR) * 4.2) * vol * 0.45
+            for i in range(n)]
+
+
 def make_sfx(events, total, path):
-    rate = 48000
-    n = max(1, int(total * rate))
-    buf = [0.0] * n
-    rnd = random.Random(42)
-
-    def add_tone(t0, dur, f0, f1, vol):
-        s0 = int(t0 * rate)
-        m = int(dur * rate)
-        for i in range(m):
-            if s0 + i >= n:
+    """events: [(time_s, 'impact'|'whoosh'|'pop'|'ding')]  (never placed on top of speech) -> stereo wav, same length as the reel."""
+    rnd = random.Random(7)
+    buf = [0.0] * int((total + 1.5) * SR)
+    for ev in events:                      # (time, kind) or (time, kind, gain)
+        t, kind = ev[0], ev[1]
+        gain = ev[2] if len(ev) > 2 else 1.0
+        snd = [v * gain for v in {"impact": lambda: _impact(rnd), "whoosh": lambda: _whoosh(rnd),
+                                  "pop": lambda: _pop(rnd), "ding": _ding}[kind]()]
+        start = max(int(t * SR), 0)
+        for i, v in enumerate(snd):
+            if start + i >= len(buf):
                 break
-            p = i / max(1, m)
-            freq = f0 + (f1 - f0) * p
-            env = math.sin(math.pi * p) ** 1.5
-            buf[s0 + i] += math.sin(2 * math.pi * freq * (i / rate)) * env * vol
-
-    for t0, kind in events:
-        if kind == "impact":
-            add_tone(t0, 0.35, 130, 42, 0.45)
-        elif kind == "whoosh":
-            s0 = int(t0 * rate)
-            m = int(0.32 * rate)
-            for i in range(m):
-                if s0 + i >= n:
-                    break
-                p = i / max(1, m)
-                buf[s0 + i] += rnd.uniform(-1, 1) * (math.sin(math.pi * p) ** 2) * 0.22
-        elif kind == "pop":
-            add_tone(t0, 0.09, 420, 820, 0.35)
-
-    out = array.array("h", (max(-32767, min(32767, int(x * 32767))) for x in buf))
-    with wave.open(str(path), "wb") as wf:
-        wf.setnchannels(1)
-        wf.setsampwidth(2)
-        wf.setframerate(rate)
-        wf.writeframes(out.tobytes())
+            buf[start + i] += v
+    pcm = array.array("h")
+    for v in buf:
+        v = max(-1.0, min(1.0, v))
+        pcm.append(int(v * 32000))
+        pcm.append(int(v * 32000))
+    with wave.open(str(path), "wb") as w:
+        w.setnchannels(2)
+        w.setsampwidth(2)
+        w.setframerate(SR)
+        w.writeframes(pcm.tobytes())
 
 
 def make_bed(total, path):
-    rate = 48000
-    n = max(1, int(total * rate))
-    freqs = (110.0, 164.81, 220.0, 261.63)
-    out = array.array("h")
-    for i in range(n):
-        t = i / rate
-        fade = min(1.0, t / 1.2, max(0.0, (total - t) / 1.5))
-        s = sum(math.sin(2 * math.pi * f * t + idx) for idx, f in enumerate(freqs)) / len(freqs)
-        out.append(int(s * fade * 0.14 * 32767))
-    with wave.open(str(path), "wb") as wf:
-        wf.setnchannels(1)
-        wf.setsampwidth(2)
-        wf.setframerate(rate)
-        wf.writeframes(out.tobytes())
+    """Warm A-major drone pad (soft sines + slow tremolo) used when ./music has no tracks."""
+    d = total + 1.0
+    freqs = (110.0, 164.81, 220.5, 277.18, 329.63, 441.0)
+    cmd = ["ffmpeg", "-y"]
+    for f in freqs:
+        cmd += ["-f", "lavfi", "-i", f"sine=f={f}:d={d:.2f}:r={SR}"]
+    ins = "".join(f"[{i}:a]" for i in range(len(freqs)))
+    fc = (f"{ins}amix=inputs={len(freqs)}:normalize=0,tremolo=f=0.17:d=0.4,lowpass=f=1100,"
+          f"volume=0.07,afade=t=in:d=2,afade=t=out:st={max(d - 2.5, 0):.2f}:d=2.5[o]")
+    run(cmd + ["-filter_complex", fc, "-map", "[o]", "-ac", "2", str(path)])
 
 
-# ------------------------------------------------------------------ Expressive Wolf Rig + Directional Pointers
-def pointer_arrow_svg(pdir, accent):
-    if not pdir or pdir == "none":
-        return ""
-    angles = {
-        "right": 0,
-        "down": 90,
-        "left": 180,
-        "up": 270,
-        "up_right": 315,
-        "up_left": 225,
+
+
+# ------------------------------------------------------------------ icons
+# 230 detailed icons: 120x120 grid. classes: f=soft fill, d=light detail, s=solid.
+ICONS = {
+ "robot": "<path d='M60 10v12M54 10h12'/><rect class='f' x='24' y='31' width='72' height='58' rx='18'/><path d='M24 49H13v23h11M96 49h11v23H96M39 89v12M81 89v12M45 101h30M39 54h10M71 54h10'/><rect class='f' x='43' y='43' width='34' height='23' rx='7'/><circle cx='51' cy='54' r='3' fill='currentColor'/><circle cx='69' cy='54' r='3' fill='currentColor'/><path d='M49 76h22M60 22v9'/>",
+ "bitcoin": "<circle cx='60' cy='60' r='49'/><circle cx='60' cy='60' r='40'/><path d='M49 27v66M68 27v66M42 37h25c19 0 22 23 4 26 22 2 20 29 0 29H42M42 37h29M42 89h29'/><path d='M43 18v8M77 18v8M43 94v8M77 94v8'/>",
+ "shop": "<path class='f' d='M18 48h84v57H18Z'/><path d='m13 48 10-27h74l10 27M13 48c0 10 16 10 16 0 0 10 16 10 16 0 0 10 16 10 16 0 0 10 16 10 16 0 0 10 16 10 16 0'/><path class='f' d='M38 105V72h24v33M74 69h16v16H74Z'/>",
+ "tree": "<path class='f' d='M60 12 27 52h18L22 78h29v29h18V78h29L75 52h18Z'/><path d='M60 82v25'/>",
+ "brain": "<path class='f' d='M48 20c-13-12-31-2-29 13-13 8-9 27 3 31-5 15 8 27 22 20 5 10 18 9 20-2V22C60 12 51 12 48 20Z'/><path class='f' d='M72 20c13-12 31-2 29 13 13 8 9 27-3 31 5 15-8 27-22 20-5 10-18 9-20-2V22c0-10 9-10 16-2Z'/><path d='M38 31c10 1 14 9 12 18M31 58c10-5 18 1 19 10M83 31c-10 1-14 9-12 18M90 58c-10-5-18 1-19 10'/>",
+ "target": "<circle class='f' cx='60' cy='60' r='48'/><circle cx='60' cy='60' r='35'/><circle class='f' cx='60' cy='60' r='22'/><circle class='s' cx='60' cy='60' r='8'/><path d='M62 58 100 20'/><path class='d' d='M84 28l8 8M92 20l8 8'/>",
+ "growth": "<path d='M16 14v92h92'/><path class='f' d='M28 88 50 66l16 12 32-40v68H28Z'/><path d='m28 88 22-22 16 12 32-40'/><path d='M80 38h18v18'/><circle class='s' cx='50' cy='66' r='3.5'/><circle class='s' cx='66' cy='78' r='3.5'/>",
+ "book": "<path class='f' d='M15 25c20-7 34-2 45 8v61C49 83 34 79 15 86Z'/><path class='f' d='M105 25c-20-7-34-2-45 8v61c11-11 26-15 45-8Z'/><path d='M29 42c8-2 15 0 22 4M29 55c8-2 15 0 22 4M91 42c-8-2-15 0-22 4M91 55c-8-2-15 0-22 4'/>",
+ "heart": "<path class='f' d='M60 106C20 78 8 54 8 38 8 22 21 11 36 11c10 0 19 5 24 15 5-10 14-15 24-15 15 0 28 11 28 27 0 16-12 40-52 68Z'/><path class='d' d='M24 36c0-7 5-12 12-12'/>",
+ "time": "<circle cx='60' cy='60' r='42'/><path d='M60 34v28l20 13'/>",
+ "question": "<path d='M38 42c2-27 42-31 48-6 4 18-22 21-25 39'/><circle cx='60' cy='91' r='3'/>",
+ "network": "<circle cx='60' cy='22' r='10'/><circle cx='25' cy='86' r='10'/><circle cx='95' cy='86' r='10'/><circle cx='60' cy='62' r='12'/><path d='M55 32 42 52M65 32 78 52M50 70 32 79M70 70 88 79'/>",
+ "people": "<circle cx='60' cy='31' r='13'/><circle cx='28' cy='43' r='10'/><circle cx='92' cy='43' r='10'/><path d='M34 95V83c0-15 12-26 26-26s26 11 26 26v12M9 91V78c0-10 8-18 18-18M111 91V78c0-10-8-18-18-18'/>",
+ "spark": "<path class='f' d='m60 8 12 37 37 15-37 12-12 37-12-37L11 60l37-15Z'/><path class='f' d='m97 9 4 12 12 4-12 4-4 12-4-12-12-4 12-4Z'/>",
+ "bulb": "<path class='f' d='M60 8C38 8 24 24 24 44c0 14 8 22 14 30 3 4 4 8 4 12h36c0-4 1-8 4-12 6-8 14-16 14-30C96 24 82 8 60 8Z'/><path d='M44 98h32M48 108h24'/><path class='d' d='M50 86V66l10-12 10 12v20M38 40c0-9 6-17 14-20'/>",
+ "shield": "<path class='f' d='M60 8 104 22V58C104 86 84 104 60 112 36 104 16 86 16 58V22Z'/><path class='d' d='M60 20 94 31V58C94 79 79 93 60 100 41 93 26 79 26 58V31Z'/><path d='m42 60 14 14 24-28'/>",
+ "chat": "<path class='f' d='M18 23h84v58H55L32 99V81H18Z'/><path d='M34 42h52M34 58h38'/>",
+ "trophy": "<path class='f' d='M34 12h52v34c0 18-12 30-26 30S34 64 34 46Z'/><path d='M34 22H16c0 22 8 32 20 36M86 22h18c0 22-8 32-20 36'/><path d='M60 76v16M44 108h32M50 92h20v16H50Z'/><path class='s' d='m60 26 4 9 10 1-7 7 2 10-9-5-9 5 2-10-7-7 10-1Z'/>",
+ "compass": "<circle class='f' cx='60' cy='60' r='52'/><circle class='d' cx='60' cy='60' r='45'/><path class='d' d='M60 25L60 16M74.9 24L76.8 19.3M87.6 32.4L91.1 28.9M96 45.1L100.7 43.2M95 60L104 60M96 74.9L100.7 76.8M87.6 87.6L91.1 91.1M74.9 96L76.8 100.7M60 95L60 104M45.1 96L43.2 100.7M32.4 87.6L28.9 91.1M24 74.9L19.3 76.8M25 60L16 60M24 45.1L19.3 43.2M32.4 32.4L28.9 28.9M45.1 24L43.2 19.3'/><g transform='rotate(40 60 60)'><path class='s' d='M60 22 72 60H48Z'/><path class='f' d='M48 60h24L60 98Z'/></g><circle cx='60' cy='60' r='6' class='f'/><circle class='s' cx='60' cy='60' r='2.5'/>",
+ "scales": "<path d='M60 16v90M40 108h40'/><path d='M18 28h84'/><circle class='s' cx='60' cy='14' r='5'/><path d='M18 28 6 70M18 28l12 42M102 28 90 70M102 28l12 42'/><path class='f' d='M4 70a14 14 0 0 0 28 0Z'/><path class='f' d='M88 70a14 14 0 0 0 28 0Z'/>",
+ "calendar": "<rect class='f' x='18' y='25' width='84' height='78' rx='8'/><path d='M18 44h84M39 15v20M81 15v20M36 61h12M56 61h12M76 61h12M36 78h12M56 78h12'/>",
+ "handshake": "<path class='f' d='m12 48 20-20 20 4 10 10 10-8 16 2 20 18-18 22-14-4-12 10-12-5-10 1-18-20Z'/><path d='m42 49 18 16c6 5 13-3 8-8M52 42l22 18c6 5 13-3 8-8M32 28l-9-9M88 36l10-8'/>",
+ "lightning": "<path class='f' d='M68 8 25 66h28l-5 46 47-65H65Z'/>",
+ "flag": "<path d='M25 108V12M27 18h65L78 40l14 20H27'/>",
+ "mountain": "<path class='f' d='m8 100 35-62 18 28 13-19 38 53Z'/><path d='m30 61 13-23 18 28 13-19 12 19'/>",
+ "lock": "<rect class='f' x='20' y='52' width='80' height='58' rx='11'/><path d='M34 52V38a26 26 0 0 1 52 0v14'/><circle class='s' cx='60' cy='76' r='8'/><path class='d' d='M60 82v16'/>",
+ "eye": "<path class='f' d='M6 60C22 34 40 24 60 24s38 10 54 36C98 86 80 96 60 96S22 86 6 60Z'/><circle class='d' cx='60' cy='60' r='23'/><circle class='s' cx='60' cy='60' r='10'/><circle class='d' cx='69' cy='51' r='3'/>",
+ "puzzle": "<path class='f' d='M20 20h25a12 12 0 1 1 24 0h31v31a12 12 0 1 0 0 24v25H69a12 12 0 1 0-24 0H20V69a12 12 0 1 0 0-24Z'/>",
+ "woman": "<circle class='f' cx='60' cy='28' r='17'/><path class='d' d='M43 34c-6 12-4 26 0 34M77 34c6 12 4 26 0 34'/><path class='f' d='M60 52c-16 0-24 12-26 24l-10 32h72L86 76C84 64 76 52 60 52Z'/>",
+ "man": "<circle class='f' cx='60' cy='30' r='18'/><path class='f' d='M22 108V84c0-14 10-24 24-24h28c14 0 24 10 24 24v24Z'/><path class='d' d='M60 60v22'/>",
+ "sun": "<circle class='f' cx='60' cy='60' r='24'/><circle class='d' cx='60' cy='60' r='32'/><path d='M94 60L108 60M89.4 77L96.4 81M77 89.4L84 101.6M60 94L60 102M43 89.4L36 101.6M30.6 77L23.6 81M26 60L12 60M30.6 43L23.6 39M43 30.6L36 18.4M60 26L60 18M77 30.6L84 18.4M89.4 43L96.4 39'/><circle class='s' cx='60' cy='60' r='5'/>",
+ "moon": "<path class='f' d='M83 17c-7 4-13 13-15 24-5 25 12 49 37 54-8 10-22 16-37 16-28 0-50-22-50-50S40 11 68 11c5 0 10 2 15 6Z' />",
+ "sleep": "<path d='M14 83h92M23 83V58h74v25M23 58l10-17h25l10 17M42 27h16l-16 16h17M75 17h17L75 34h18' />",
+ "tools": "<path class='f' d='M22 18a25 25 0 0 0 31 31l43 43-14 14-43-43A25 25 0 0 1 22 18Z'/><path d='m75 19 8-8a19 19 0 0 1 24 24l-18 18-14-14 18-18' />",
+ "cigarette": "<path class='f' d='m23 82 67-39 13 22-67 39Z'/><path d='m79 50 13 22M18 91l12 20M72 29c-9-10 7-13 0-24M92 25c-9-10 7-13 0-24' />",
+ "bird": "<path class='f' d='M12 72c8-26 30-40 52-34 12 3 20 11 24 22l22 6-22 8c-6 20-28 30-52 22-12-4-20-12-24-24Z'/><circle class='s' cx='80' cy='54' r='3.5'/><path class='d' d='M30 72c14-8 30-6 42 4M42 94l-6 14M62 98l-2 10'/>",
+ "lion": "<path class='f' d='M60 9 72 18 88 15 94 31 108 41 101 58 108 75 93 86 88 103 70 100 60 112 48 100 30 103 25 86 10 75 17 58 10 41 26 31 31 15 48 18Z'/><path d='M39 51q8-8 16 0M65 51q8-8 16 0M55 67l5 5 5-5M60 72v10M48 86q12 9 24 0' />",
+ "fox": "<path class='f' d='M20 23 46 35 60 24 74 35 100 23 94 72 60 105 26 72Z'/><path d='M39 57l14 5M81 57l-14 5M53 76l7 7 7-7M60 83v8' />",
+ "wolf": "<path class='f' d='M17 18 43 32 60 25 77 32 103 18 98 66 84 91 60 108 36 91 22 66Z'/><path d='M39 55l14 5M81 55l-14 5M53 75l7 7 7-7M60 82l-9 9M60 82l9 9M46 38l-8-11M74 38l8-11' />",
+ "sheep": "<path class='f' d='M35 45c-13-12 1-30 16-21 7-17 29-13 31 3 17-5 27 13 16 25 15 14 3 32-12 29-8 17-29 17-36 2-17 8-31-9-21-23-14-3-15-24 6-15Z'/><path class='f' d='M48 52h24c12 0 17 9 14 21l-8 20H42l-8-20c-3-12 2-21 14-21Z'/><path d='M49 65h1M71 65h1M55 79q5 5 10 0M42 91v15M78 91v15' />",
+ "cow": "<path class='f' d='M30 35 13 18 11 51 28 59M90 35l17-17 2 33-17 8M34 43c0-18 12-28 26-28s26 10 26 28v40c0 16-12 27-26 27S34 99 34 83Z'/><path d='M44 58h1M75 58h1M44 82c8 12 24 12 32 0M48 82v8M72 82v8' />",
+ "phone": "<path class='f' d='M34 15 20 29c-5 5 1 25 22 46s41 27 46 22l14-14-22-20-13 12c-9-5-17-13-22-22l12-13Z'/><path d='M70 18c17 4 28 15 32 32M70 34c9 2 14 7 16 16'/>",
+ "megaphone": "<path class='f' d='M15 48h22l57-25v74L37 72H15Z'/><path d='m37 72 9 28h19L54 79M15 48v24M105 44l9-8M105 72l9 8'/>",
+ "gear": "<path class='f' d='M53.6 23.6 L54.3 13.4 L65.7 13.4 L66.4 23.6 A37 37 0 0 1 81.2 29.7 L88.9 23 L97 31.1 L90.3 38.8 A37 37 0 0 1 96.4 53.6 L106.6 54.3 L106.6 65.7 L96.4 66.4 A37 37 0 0 1 90.3 81.2 L97 88.9 L88.9 97 L81.2 90.3 A37 37 0 0 1 66.4 96.4 L65.7 106.6 L54.3 106.6 L53.6 96.4 A37 37 0 0 1 38.8 90.3 L31.1 97 L23 88.9 L29.7 81.2 A37 37 0 0 1 23.6 66.4 L13.4 65.7 L13.4 54.3 L23.6 53.6 A37 37 0 0 1 29.7 38.8 L23 31.1 L31.1 23 L38.8 29.7 A37 37 0 0 1 53.6 23.6Z'/><circle class='f' cx='60' cy='60' r='17'/><circle class='d' cx='60' cy='60' r='8'/>",
+ "crown": "<path class='f' d='M12 90 12 40 36 62 60 24 84 62 108 40 108 90Z'/><path class='f' d='M12 90h96v16H12Z'/><path class='d' d='M36 62v28M84 62v28M60 40v50'/><g class='s'><circle cx='12' cy='36' r='6'/><circle cx='60' cy='18' r='6'/><circle cx='108' cy='36' r='6'/></g><path class='d' d='M30 98h6M54 98h12M84 98h6'/>",
+ "stairs": "<path d='M15 100V80h22V60h22V40h22V20h24'/><path d='M78 20h27v27M105 20 70 55'/><path d='M15 109h90'/>",
+ "home": "<path d='M6 58 60 10l54 48'/><path class='f' d='M20 50v58h80V50L60 14Z'/><rect class='d' x='47' y='72' width='26' height='36' rx='4'/><circle class='d' cx='60' cy='46' r='8'/>",
+ "warning": "<path class='f' d='M60 12 110 104H10Z'/><path d='M60 42v29'/><circle cx='60' cy='86' r='4' fill='currentColor'/>",
+ "star": "<path class='f' d='M60 12 L72.3 45 L107.6 46.5 L80 68.5 L89.4 102.5 L60 83 L30.6 102.5 L40 68.5 L12.4 46.5 L47.7 45Z'/><path class='d' d='M60 34 L67.1 52.3 L86.6 53.3 L71.4 65.7 L76.5 84.7 L60 74 L43.5 84.7 L48.6 65.7 L33.4 53.3 L52.9 52.3Z'/>",
+ "car": "<path class='f' d='m18 70 10-30h64l10 30v25H18Z'/><path d='M28 40 40 20h40l12 20M18 70h84M32 95v10M88 95v10'/><circle cx='34' cy='75' r='7'/><circle cx='86' cy='75' r='7'/>",
+ "mask": "<path class='f' d='M18 38Q60 8 102 38v28Q60 108 18 66Z'/><path d='M28 51q14-12 28 0M64 51q14-12 28 0M35 72q25 17 50 0'/><path d='M18 42 9 35M102 42l9-7' />",
+ "ear": "<path d='M31 61V48c0-21 13-35 31-35s31 14 31 34c0 17-10 23-19 32-6 6-7 15-15 20-11 7-24-1-24-13'/><path d='M48 51c0-9 6-15 14-15s14 6 14 14c0 9-7 13-13 19-4 4-4 10-9 13'/><path d='M42 91q-2 12 9 16' />",
+ "sleep_symbol": "<path d='M18 28h34L18 61h35M65 16h37L65 53h37M48 76h55L48 111h55'/><path class='f' d='m20 12 3 8 8 3-8 3-3 8-3-8-8-3 8-3Z'/> ",
+ "traffic_light": "<rect class='f' x='37' y='10' width='46' height='91' rx='12'/><circle cx='60' cy='31' r='10'/><circle cx='60' cy='56' r='10'/><circle cx='60' cy='81' r='10'/><path d='M60 101v10M48 111h24'/>",
+ "banknote": "<rect class='f' x='6' y='28' width='108' height='64' rx='9'/><rect class='d' x='15' y='37' width='90' height='46' rx='5'/><circle class='f' cx='60' cy='60' r='16'/><circle class='d' cx='60' cy='60' r='9'/><g class='s'><circle cx='27' cy='48' r='3.5'/><circle cx='93' cy='48' r='3.5'/><circle cx='27' cy='72' r='3.5'/><circle cx='93' cy='72' r='3.5'/></g><path class='d' d='M36 60h10M74 60h10'/>",
+ "road": "<path d='M37 110 49 10M83 110 71 10'/><path d='M60 16v17M60 48v18M60 83v18'/><path d='M37 110h46'/>",
+ "airplane": "<path class='f' d='M60 8 70 51l38 21v12L69 73l-3 27 12 9v6l-18-6-18 6v-6l12-9-3-27-39 11V72l38-21Z'/><path d='M49 49h22'/>",
+ "train": "<rect class='f' x='25' y='12' width='70' height='86' rx='16'/><path d='M25 62h70M39 28h16v19H39ZM65 28h16v19H65ZM39 98l-10 13M81 98l10 13M39 82h42'/><circle cx='42' cy='70' r='4'/><circle cx='78' cy='70' r='4'/>",
+ "u_turn": "<path d='M38 106V48c0-17 10-27 25-27s25 10 25 27v12'/><path d='m70 49 18 18 18-18'/><path d='M38 78h25'/>",
+ "stop_sign": "<path class='f' d='m39 10 42 0 29 29v42l-29 29H39L10 81V39Z'/><path class='f' d='M34 48h52v24H34Z'/><path d='M43 60h34'/>",
+ "speaker": "<path class='f' d='M14 46h23l42-25v78L37 74H14Z'/><path d='M37 74 46 105h18L55 84'/><path d='M91 43q18 17 0 34M100 31q29 29 0 58'/>",
+ "mobile": "<rect class='f' x='31' y='9' width='58' height='102' rx='11'/><path d='M45 21h30M53 96h14'/><circle cx='60' cy='84' r='3'/>",
+ "motorcycle": "<circle cx='28' cy='86' r='18'/><circle cx='94' cy='86' r='18'/><path d='m28 86 23-34h22l21 34H60L48 65M51 52h-9M72 52l10-12h12M60 86l-9-34'/><path d='M78 36h15'/>",
+ "building": "<path d='M18 108V20h84v88M18 42h84M18 64h84M18 86h84'/><path d='M31 30h8M53 30h8M75 30h8M31 52h8M53 52h8M75 52h8M31 74h8M53 74h8M75 74h8M49 108V91h22v17'/>",
+ "dumbbell": "<path d='M12 43v34M25 32v56M25 60h70M95 32v56M108 43v34'/><path d='M12 60h13M95 60h13'/>",
+ "location": "<path class='f' d='M60 112C38 86 22 70 22 50a38 38 0 0 1 76 0c0 20-16 36-38 62Z'/><circle class='d' cx='60' cy='50' r='15'/><circle class='s' cx='60' cy='50' r='5'/>",
+ "wallet": "<rect class='d' x='20' y='14' width='66' height='34' rx='6'/><rect class='f' x='8' y='32' width='104' height='72' rx='13'/><path class='d' d='M20 46h58' stroke-dasharray='5 6'/><path class='f' d='M82 58h30v30H82a15 15 0 0 1 0-30Z'/><circle class='s' cx='96' cy='73' r='4.5'/><path class='d' d='M20 92h50' stroke-dasharray='5 6'/>",
+ "coins": "<ellipse class='f' cx='60' cy='30' rx='36' ry='13'/><ellipse class='d' cx='60' cy='30' rx='23' ry='7.5'/><path d='M24 30v20c0 7 16 13 36 13s36-6 36-13V30M24 50v20c0 7 16 13 36 13s36-6 36-13V50M24 70v20c0 7 16 13 36 13s36-6 36-13V70'/><path class='d' d='M40 66v9M60 70v9M80 66v9M40 86v9M60 90v9M80 86v9'/><path class='s' d='M56 28h8v4h-8z'/>",
+ "piggy": "<path class='f' d='M22 66c0-20 16-34 38-34 8 0 14 2 20 5l14-7-3 17c5 4 8 10 8 17 0 8-4 13-10 17v12H74v-7H48v7H36V86C27 80 22 74 22 66Z'/><circle class='s' cx='84' cy='58' r='3.5'/><path class='d' d='M50 44h24'/><circle class='f' cx='62' cy='16' r='8'/><path class='d' d='M62 12v8'/>",
+ "bank": "<path class='f' d='M10 44 60 14l50 30Z'/><path d='M24 54v38M44 54v38M76 54v38M96 54v38M14 100h92M8 110h104'/><circle class='d' cx='60' cy='34' r='7'/>",
+ "card": "<rect class='f' x='10' y='26' width='100' height='68' rx='11'/><path d='M10 46h100'/><rect class='d' x='22' y='62' width='22' height='16' rx='4'/><path class='d' d='M56 70h14M76 70h14M56 82h34'/>",
+ "chart_bar": "<path d='M16 14v92h92'/><rect class='f' x='28' y='64' width='16' height='42' rx='2'/><rect class='f' x='54' y='44' width='16' height='62' rx='2'/><rect class='f' x='80' y='22' width='16' height='84' rx='2'/>",
+ "chart_down": "<path d='M16 14v92h92'/><path class='f' d='M28 36 50 58l16-12 32 40v20H28Z'/><path d='m28 36 22 22 16-12 32 40'/><path d='M80 86h18V68'/>",
+ "pie": "<circle cx='60' cy='62' r='44'/><path class='f' d='M60 62V18a44 44 0 0 1 44 44Z'/><path class='d' d='M60 62 91 93'/>",
+ "calculator": "<rect class='f' x='24' y='10' width='72' height='100' rx='11'/><rect class='d' x='34' y='20' width='52' height='22' rx='5'/><g class='s'><circle cx='40' cy='60' r='4.5'/><circle cx='60' cy='60' r='4.5'/><circle cx='80' cy='60' r='4.5'/><circle cx='40' cy='78' r='4.5'/><circle cx='60' cy='78' r='4.5'/><circle cx='80' cy='78' r='4.5'/><circle cx='40' cy='96' r='4.5'/><circle cx='60' cy='96' r='4.5'/></g><rect class='s' x='73' y='90' width='14' height='12' rx='3'/>",
+ "percent": "<circle class='f' cx='36' cy='36' r='15'/><circle class='f' cx='84' cy='84' r='15'/><path d='M92 22 28 98'/>",
+ "price_tag": "<path class='f' d='M12 62V16h46l50 50-42 42Z'/><circle class='s' cx='34' cy='38' r='6'/><path class='d' d='M54 62l20 20M44 72l16 16'/>",
+ "cart": "<path d='M8 20h18l14 58h56'/><path class='f' d='M32 36h78l-12 34H42Z'/><circle class='f' cx='50' cy='96' r='8'/><circle class='f' cx='88' cy='96' r='8'/><path class='d' d='M54 42v22M70 42v22M86 42v22'/>",
+ "diamond": "<path class='f' d='M30 14h60l22 28-52 64L8 42Z'/><path class='d' d='M8 42h104M44 42l16 64 16-64M44 42l-14-28M76 42l14-28M44 42l16-28 16 28'/>",
+ "gold_bar": "<path class='f' d='M10 106V88l12-18h76l12 18v18Z'/><path d='M10 88h100'/><path class='f' d='M32 70l10-22h36l10 22'/><path class='d' d='M42 48v22M78 48v22M22 98h20M62 98h20'/>",
+ "hourglass": "<path d='M28 10h64M28 110h64'/><path class='f' d='M34 10c0 30 26 32 26 50S34 80 34 110h52c0-30-26-32-26-50s26-20 26-50Z'/><path class='d' d='M44 22c4 12 16 16 16 26 0-10 12-14 16-26M46 100h28'/>",
+ "key": "<circle class='f' cx='38' cy='40' r='24'/><circle class='d' cx='38' cy='40' r='9'/><path d='M55 57 106 108M86 88l12-12M96 98l10-10'/>",
+ "rocket": "<path class='f' d='M60 8c22 16 28 44 22 74H38c-6-30 0-58 22-74Z'/><circle class='d' cx='60' cy='42' r='10'/><path d='M38 66 22 90l6 14 16-8M82 66l16 24-6 14-16-8'/><path class='f' d='M50 86v12l10 16 10-16V86Z'/>",
+ "medal": "<path d='M34 8 52 44M86 8 68 44'/><circle class='f' cx='60' cy='76' r='30'/><circle class='d' cx='60' cy='76' r='21'/><path class='s' d='m60 62 4 9 10 1-7 7 2 10-9-5-9 5 2-10-7-7 10-1Z'/>",
+ "grad_cap": "<path class='f' d='M60 20 8 44l52 24 52-24Z'/><path d='M28 56v24c0 12 64 12 64 0V56M108 48v30'/><circle class='s' cx='108' cy='84' r='5'/>",
+ "pencil": "<path class='f' d='M20 100l6-24L78 24l18 18-52 52Z'/><path d='m26 76 18 18M66 36l18 18'/><path class='d' d='M16 110h56'/><path d='m82 20 8-8 18 18-8 8'/>",
+ "checklist": "<rect class='f' x='22' y='16' width='76' height='94' rx='10'/><rect class='f' x='42' y='8' width='36' height='16' rx='6'/><path class='d' d='m34 50 6 6 10-12M34 76l6 6 10-12'/><path d='M62 50h24M62 76h24M34 98h28'/>",
+ "magnifier": "<circle class='f' cx='50' cy='50' r='32'/><path d='M74 74l32 32'/><path class='d' d='M34 46a18 18 0 0 1 16-16'/>",
+ "fire": "<path class='f' d='M60 8c4 20 28 28 28 56a28 28 0 0 1-56 0c0-16 8-24 16-34 2 10 6 16 12 16-2-14-2-24 0-38Z'/><path class='d' d='M60 108a13 13 0 0 1-13-13c0-12 9-16 11-26 8 6 15 14 15 26a13 13 0 0 1-13 13Z'/>",
+ "sprout": "<path d='M60 108V56'/><path class='f' d='M60 74C36 76 22 62 22 40c24-2 38 10 38 34Z'/><path class='f' d='M60 58C58 34 72 18 98 18c2 26-12 42-38 40Z'/><path class='d' d='M30 46l20 20M70 42l14-8'/><path d='M30 108h60'/>",
+ "drop": "<path class='f' d='M60 8C86 40 100 56 100 76a40 40 0 0 1-80 0C20 56 34 40 60 8Z'/><path class='d' d='M38 82a22 22 0 0 0 16 20'/>",
+ "battery": "<rect class='f' x='10' y='36' width='88' height='48' rx='10'/><path d='M106 52v16'/><g class='s'><rect x='20' y='46' width='16' height='28' rx='3'/><rect x='42' y='46' width='16' height='28' rx='3'/><rect x='64' y='46' width='16' height='28' rx='3'/></g>",
+ "heartbeat": "<path class='f' d='M60 104 18 64C-4 40 28 10 50 30l10 10 10-10c22-20 54 10 32 34Z'/><path class='d' d='M16 64h28l8-16 14 32 10-22 6 6h22'/>",
+ "medical": "<rect class='f' x='16' y='16' width='88' height='88' rx='18'/><path d='M60 34v52M34 60h52'/>",
+ "runner": "<circle class='f' cx='74' cy='18' r='9'/><path d='M68 34 54 64 34 70M54 64l20 20-8 24M54 64 38 84 20 92M64 42l18 10 14-10'/>",
+ "apple": "<path class='f' d='M60 36C50 28 20 30 22 62c2 26 20 46 32 46 4 0 4-2 6-2s2 2 6 2c12 0 30-20 32-46 2-32-28-34-38-26Z'/><path d='M60 36c0-12 4-20 12-26'/><path class='f' d='M64 24c6-8 16-8 22-4-4 8-14 10-22 4Z'/>",
+ "coffee": "<path class='f' d='M18 44h66v30c0 18-12 30-33 30S18 92 18 74Z'/><path d='M84 52h8a12 12 0 0 1 0 24h-8M12 114h78'/><path class='d' d='M34 14c-6 8 6 10 0 20M52 14c-6 8 6 10 0 20M70 14c-6 8 6 10 0 20'/>",
+ "alarm": "<circle class='f' cx='60' cy='66' r='36'/><path class='d' d='M60 44v22l14 10'/><path d='M20 28 36 14M100 28 84 14M34 102l-8 10M86 102l8 10'/>",
+ "stopwatch": "<circle class='f' cx='60' cy='68' r='38'/><path d='M48 10h24M60 10v20M98 26l8 8'/><path class='d' d='M60 68 80 46M60 36v6M92 68h-6M60 100v-6M28 68h6'/><circle class='s' cx='60' cy='68' r='4'/>",
+ "sunrise": "<path class='f' d='M20 84a40 40 0 0 1 80 0Z'/><path d='M8 84h104M30 98h60M44 110h32'/><path class='d' d='M60 14v14M22 32l10 10M98 32 88 42M6 60h12M102 60h12'/>",
+ "envelope": "<rect class='f' x='10' y='26' width='100' height='68' rx='10'/><path d='m12 32 48 36 48-36'/><path class='d' d='M12 90 44 60M108 90 76 60'/>",
+ "bell": "<path class='f' d='M28 88h64c-9-9-12-20-12-36 0-17-8-29-20-32-12 3-20 15-20 32 0 16-3 27-12 36Z'/><path d='M60 12v8M50 98a10 10 0 0 0 20 0'/><path class='d' d='M44 56c0-10 4-18 10-22'/>",
+ "thumbs_up": "<path class='f' d='M10 54h24v54H10Z'/><path class='f' d='M34 56 50 18c9 0 15 7 13 17l-3 15h34c8 0 13 6 11 14l-8 34c-2 6-6 10-13 10H34Z'/>",
+ "dialog": "<path class='f' d='M10 16h66v44H40L24 74V60H10Z'/><path class='f' d='M48 66h62v34H98v14L80 100H48Z'/><path class='d' d='M24 32h38M24 44h24M62 80h36'/>",
+ "video": "<rect class='f' x='8' y='34' width='72' height='54' rx='10'/><path class='f' d='M80 54 112 36v50L80 70Z'/><circle class='s' cx='24' cy='48' r='4'/>",
+ "microphone": "<rect class='f' x='42' y='8' width='36' height='60' rx='18'/><path d='M28 52c0 22 14 34 32 34s32-12 32-34M60 86v20M42 110h36'/><path class='d' d='M42 28h36M42 42h36'/>",
+ "share": "<circle class='f' cx='26' cy='60' r='12'/><circle class='f' cx='90' cy='26' r='12'/><circle class='f' cx='90' cy='94' r='12'/><path d='M37 54 79 32M37 66 79 88'/>",
+ "link": "<path d='M52 70a18 18 0 0 1 0-26l16-16a18 18 0 0 1 26 26l-8 8'/><path d='M68 50a18 18 0 0 1 0 26L52 92a18 18 0 0 1-26-26l8-8'/><path class='d' d='M48 72 72 48'/>",
+ "globe": "<circle class='f' cx='60' cy='60' r='48'/><ellipse class='d' cx='60' cy='60' rx='20' ry='48'/><path class='d' d='M12 60h96M20 36h80M20 84h80'/>",
+ "laptop": "<rect class='f' x='20' y='18' width='80' height='58' rx='7'/><path d='M6 92h108l-10 12H16Z'/><path class='d' d='M32 34h28M32 46h44M32 58h20'/>",
+ "code": "<path d='m38 34-26 26 26 26M82 34l26 26-26 26'/><path class='d' d='M70 22 50 98'/>",
+ "database": "<ellipse class='f' cx='60' cy='26' rx='40' ry='14'/><path d='M20 26v68c0 8 18 14 40 14s40-6 40-14V26'/><path class='d' d='M20 50c0 8 18 14 40 14s40-6 40-14M20 72c0 8 18 14 40 14s40-6 40-14'/>",
+ "cloud": "<path class='f' d='M32 94a22 22 0 0 1-2-44 30 30 0 0 1 58-6 25 25 0 0 1 2 50Z'/><path class='d' d='M60 86V58M48 70l12-12 12 12'/>",
+ "wifi": "<path d='M12 46a68 68 0 0 1 96 0M28 62a45 45 0 0 1 64 0M44 78a22 22 0 0 1 32 0'/><circle class='s' cx='60' cy='94' r='6'/>",
+ "chip": "<rect class='f' x='32' y='32' width='56' height='56' rx='9'/><rect class='d' x='46' y='46' width='28' height='28' rx='4'/><path d='M44 32V14M60 32V14M76 32V14M44 106V88M60 106V88M76 106V88M32 44H14M32 60H14M32 76H14M106 44H88M106 60H88M106 76H88'/>",
+ "fingerprint": "<path d='M22 50c4-18 18-30 38-30s34 12 38 30M32 62c0-16 12-26 28-26s28 10 28 26v10'/><path class='d' d='M44 70c0-10 6-16 16-16s16 6 16 16v12c0 12 2 18 8 26M56 70v12c0 14 4 22 12 28M32 82c0 14 4 22 10 30M20 70v6'/>",
+ "blockchain": "<rect class='f' x='6' y='42' width='30' height='30' rx='6'/><rect class='f' x='45' y='42' width='30' height='30' rx='6'/><rect class='f' x='84' y='42' width='30' height='30' rx='6'/><path d='M36 57h9M75 57h9'/><path class='d' d='M14 52h14M14 62h14M53 52h14M53 62h14M92 52h14M92 62h14M21 42V26h78v16M21 72v22h78V72'/>",
+ "cube": "<path class='f' d='M60 8 104 30v50L60 106 16 80V30Z'/><path class='d' d='M16 30 60 54l44-24M60 54v52'/>",
+ "infinity": "<path class='f' d='M60 60c-9-14-19-24-31-24C16 36 8 47 8 60s8 24 21 24c12 0 22-10 31-24s19-24 31-24c13 0 21 11 21 24s-8 24-21 24c-12 0-22-10-31-24Z'/>",
+ "repeat": "<path d='M22 52V42c0-10 8-18 18-18h46'/><path d='m76 10 14 14-14 14'/><path d='M98 68v10c0 10-8 18-18 18H34'/><path d='m44 82-14 14 14 14'/>",
+ "calendar_check": "<rect class='f' x='16' y='22' width='88' height='84' rx='9'/><path d='M16 44h88M38 12v20M82 12v20'/><path d='m38 76 14 14 30-30'/>",
+ "smile": "<circle class='f' cx='60' cy='60' r='48'/><path class='d' d='M42 48v8M78 48v8'/><path d='M36 72c6 16 42 16 48 0'/>",
+ "sad": "<circle class='f' cx='60' cy='60' r='48'/><path class='d' d='M42 48v8M78 48v8'/><path d='M38 86c6-14 38-14 44 0'/>",
+ "anchor": "<circle class='f' cx='60' cy='22' r='10'/><path d='M60 32v76M42 52h36M12 72c4 24 24 38 48 38s44-14 48-38'/><path d='m12 72-4-16M12 72l14-6M108 72l4-16M108 72l-14-6'/>",
+ "door": "<rect class='f' x='28' y='10' width='64' height='100' rx='5'/><rect class='d' x='40' y='24' width='40' height='34' rx='3'/><rect class='d' x='40' y='68' width='40' height='30' rx='3'/><circle class='s' cx='82' cy='62' r='4'/>",
+ "ladder": "<path d='M34 8v104M86 8v104M34 28h52M34 50h52M34 72h52M34 94h52'/><path class='d' d='M20 112h80'/>",
+ "bridge": "<path d='M6 66h108M34 66V24M86 66V24'/><path class='d' d='M6 54 34 24 60 66 86 24l28 30M46 40v26M74 40v26M20 42v24M100 42v24'/><path class='f' d='M6 90h108v18H6Z'/>",
+ "umbrella": "<path class='f' d='M10 60C10 32 32 12 60 12s50 20 50 48Z'/><path d='M10 60c8-8 18-8 25 0 8-8 17-8 25 0 8-8 17-8 25 0 8-8 17-8 25 0M60 60v38a10 10 0 0 1-20 0'/><path class='d' d='M36 56C38 36 48 22 60 14M84 56C82 36 72 22 60 14'/>",
+ "flask": "<path d='M44 10h32'/><path class='f' d='M50 10v36L22 96c-5 9 0 16 9 16h58c9 0 14-7 9-16L70 46V10'/><path class='d' d='M34 82h52'/><circle class='s' cx='52' cy='94' r='4'/><circle class='s' cx='70' cy='88' r='3'/>",
+ "atom": "<ellipse class='f' cx='60' cy='60' rx='50' ry='19'/><ellipse cx='60' cy='60' rx='50' ry='19' transform='rotate(60 60 60)'/><ellipse cx='60' cy='60' rx='50' ry='19' transform='rotate(120 60 60)'/><circle class='s' cx='60' cy='60' r='8'/>",
+ "palette": "<path class='f' d='M60 10C31 10 10 32 10 60s20 50 46 50c9 0 12-6 9-13s1-13 11-13h14c17 0 30-10 30-26C110 30 88 10 60 10Z'/><g class='s'><circle cx='34' cy='56' r='6'/><circle cx='48' cy='34' r='6'/><circle cx='74' cy='32' r='6'/><circle cx='90' cy='52' r='6'/></g>",
+ "camera": "<path class='f' d='M10 40h26l8-14h32l8 14h26v66H10Z'/><circle class='d' cx='60' cy='72' r='24'/><circle cx='60' cy='72' r='12'/><circle class='s' cx='96' cy='52' r='3'/>",
+ "music": "<path d='M42 92V24l60-14v68'/><path class='d' d='M42 44l60-14'/><ellipse class='f' cx='30' cy='94' rx='14' ry='11'/><ellipse class='f' cx='90' cy='80' rx='14' ry='11'/>",
+ "headphones": "<path d='M16 72V62c0-26 20-46 44-46s44 20 44 46v10'/><rect class='f' x='10' y='68' width='22' height='38' rx='9'/><rect class='f' x='88' y='68' width='22' height='38' rx='9'/>",
+ "gift": "<rect class='f' x='16' y='54' width='88' height='54' rx='4'/><rect class='f' x='10' y='36' width='100' height='18' rx='4'/><path d='M60 36v72'/><path class='d' d='M60 36C44 36 32 28 38 18s22 0 22 18c0-18 14-28 24-18s-6 18-24 18Z'/>",
+ "waves": "<path class='d' d='M8 36c12-12 24-12 36 0s24 12 36 0 24-12 32-4'/><path d='M8 62c12-12 24-12 36 0s24 12 36 0 24-12 32-4'/><path d='M8 88c12-12 24-12 36 0s24 12 36 0 24-12 32-4'/>",
+ "candles": "<path d='M30 12v16M30 76v22M60 8v22M60 88v18M90 24v12M90 94v16'/><rect class='f' x='20' y='28' width='20' height='48' rx='3'/><rect class='s' x='50' y='30' width='20' height='58' rx='3'/><rect class='f' x='80' y='36' width='20' height='58' rx='3'/>",
+ "safe": "<rect class='f' x='10' y='14' width='100' height='88' rx='10'/><rect class='d' x='24' y='28' width='72' height='60' rx='6'/><circle cx='60' cy='58' r='16'/><path class='d' d='M60 46v24M48 58h24'/><path d='M28 102v8M92 102v8'/>",
+ "receipt": "<path class='f' d='M24 8h72v104l-12-8-12 8-12-8-12 8-12-8-12 8Z'/><path class='d' d='M38 32h44M38 50h44M38 68h24'/><circle class='s' cx='76' cy='78' r='4'/>",
+ "document": "<path class='f' d='M28 8h44l24 24v80H28Z'/><path d='M72 8v24h24'/><path class='d' d='M40 52h40M40 68h40M40 84h24'/>",
+ "person": "<circle class='f' cx='60' cy='34' r='20'/><path class='f' d='M20 108c0-24 18-40 40-40s40 16 40 40Z'/>",
+ "thought": "<path class='f' d='M28 72a20 20 0 0 1-2-40 26 26 0 0 1 50-4 22 22 0 0 1 14 44Z'/><circle class='f' cx='40' cy='90' r='7'/><circle class='f' cx='28' cy='104' r='4'/>",
+ "exclamation": "<circle class='f' cx='60' cy='60' r='48'/><path d='M60 30v36'/><circle class='s' cx='60' cy='82' r='5'/>",
+ "check": "<circle class='f' cx='60' cy='60' r='48'/><path d='m36 62 16 16 32-34'/>",
+ "cross": "<circle class='f' cx='60' cy='60' r='48'/><path d='M42 42 78 78M78 42 42 78'/>",
+ "gauge": "<path class='f' d='M14 84a46 46 0 1 1 92 0Z'/><path d='M60 84 82 50'/><circle class='s' cx='60' cy='84' r='6'/><path class='d' d='M22 66l6 3M32 46l5 5M60 34v7M88 46l-5 5M98 66l-6 3'/>",
+ "podium": "<path class='f' d='M8 108V72h32v36ZM40 108V46h40v62ZM80 108V84h32v24Z'/><path class='s' d='m60 14 5 11 12 1-9 8 3 12-11-6-11 6 3-12-9-8 12-1Z'/>",
+ "signpost": "<path d='M60 8v102M40 110h40'/><path class='f' d='M22 20h56l12 12-12 12H22Z'/><path class='f' d='M98 56H44L32 68l12 12h54Z'/>",
+ "balloon": "<path class='f' d='M60 8c20 0 34 16 34 36 0 22-16 38-34 46-18-8-34-24-34-46C26 24 40 8 60 8Z'/><path d='m54 98 6-8 6 8Z'/><path d='M60 98c-10 6 10 12 0 22'/><path class='d' d='M42 34c2-8 8-14 16-16'/>",
+ "boat": "<path class='f' d='M8 70h104l-16 28H24Z'/><path d='M60 70V10'/><path class='f' d='M64 14 98 62H64Z'/><path class='f' d='M56 24 28 62h28Z'/><path class='d' d='M10 110c12-8 24-8 36 0s24 8 36 0 20-6 28 0'/>",
+ "lock_open": "<rect class='f' x='20' y='52' width='80' height='56' rx='9'/><path d='M36 52V36a24 24 0 0 1 46-9'/><circle class='s' cx='60' cy='76' r='5'/><path class='d' d='M60 80v12'/>",
+ "turtle": "<path class='f' d='M20 80c0-26 18-42 42-42s42 16 42 42Z'/><path class='d' d='M62 38v42M38 50l14 14M86 50 72 64'/><path d='M104 80c4-10 8-14 14-12M30 80v14M80 80v14M20 80c-6 2-10 6-12 12'/>",
+ "bookmark": "<path class='f' d='M30 10h60v100L60 84 30 110Z'/><path class='d' d='M46 32h28'/>",
+ "user_plus": "<circle class='f' cx='46' cy='34' r='18'/><path class='f' d='M8 106c0-22 16-38 38-38s38 16 38 38Z'/><path d='M96 38v28M82 52h28'/>",
+ "dollar": "<circle class='f' cx='60' cy='60' r='50'/><circle class='d' cx='60' cy='60' r='41'/><path d='M60 22v76M81 45c-4-8-12-12-21-12-12 0-21 6-21 14 0 20 42 10 42 30 0 8-9 14-21 14-9 0-17-4-21-12'/>",
+ "newspaper": "<rect class='f' x='12' y='20' width='96' height='80' rx='8'/><path class='d' d='M26 36h40v28H26ZM76 36h20M76 50h20M26 78h70M26 90h50'/>",
+ "map": "<path class='f' d='M10 24 40 12l40 12 30-12v84L80 108 40 96 10 108Z'/><path class='d' d='M40 12v84M80 24v84'/>",
+ "send": "<path class='f' d='M10 56 110 10 80 108 58 78Z'/><path d='M58 78 110 10M58 78 56 104 72 90'/>",
+ "layers": "<path class='f' d='M60 12 110 38 60 64 10 38Z'/><path d='m10 60 50 26 50-26M10 82l50 26 50-26'/>",
+ "funnel": "<path class='f' d='M10 16h100L72 62v40l-24 8V62Z'/>",
+ "cat": "<path class='f' d='M20 16 46 34c9-3 19-3 28 0l26-18 6 46c0 28-18 44-46 44S14 90 14 62Z'/><circle class='s' cx='42' cy='60' r='4.5'/><circle class='s' cx='78' cy='60' r='4.5'/><path class='s' d='M54 72h12l-6 7Z'/><path d='M60 79v6M60 85q-6 6-12 2M60 85q6 6 12 2'/><path class='d' d='M6 68l24 5M8 84l22-5M114 68l-24 5M112 84l-22-5'/>",
+ "dog": "<path class='f' d='M38 22h44c10 0 16 10 16 24v22c0 24-16 40-38 40S22 92 22 68V46c0-14 6-24 16-24Z'/><path class='f' d='M36 24C20 18 8 34 10 62c1 10 9 14 15 8l5-28Z'/><path class='f' d='M84 24c16-6 28 10 26 38-1 10-9 14-15 8l-5-28Z'/><circle class='s' cx='46' cy='54' r='4.5'/><circle class='s' cx='74' cy='54' r='4.5'/><path class='f' d='M44 76h32v8c0 12-7 20-16 20s-16-8-16-20Z'/><path class='s' d='M53 78h14l-7 8Z'/><path d='M60 86v8'/>",
+ "rabbit": "<path class='f' d='M46 54C32 40 32 10 44 8c10-1 10 26 2 46Z'/><path class='f' d='M74 54C88 40 88 10 76 8c-10-1-10 26-2 46Z'/><path class='f' d='M24 80c0-20 14-32 36-32s36 12 36 32c0 20-14 30-36 30S24 100 24 80Z'/><circle class='s' cx='45' cy='76' r='4.5'/><circle class='s' cx='75' cy='76' r='4.5'/><path class='s' d='M54 86h12l-6 6Z'/><path d='M60 92v5M60 97q-6 5-11 1M60 97q6 5 11 1'/>",
+ "mouse": "<circle class='f' cx='28' cy='34' r='17'/><circle class='f' cx='92' cy='34' r='17'/><path class='f' d='M24 62c0-22 16-36 36-36s36 14 36 36c0 22-16 38-36 44C40 100 24 84 24 62Z'/><circle class='s' cx='44' cy='58' r='4.5'/><circle class='s' cx='76' cy='58' r='4.5'/><circle class='s' cx='60' cy='88' r='5.5'/><path class='d' d='M6 78l28 6M8 94l26-6M114 78l-28 6M112 94l-26-6'/>",
+ "horse": "<path class='f' d='M38 34 28 12 52 28Z'/><path class='f' d='M82 34 92 12 68 28Z'/><path class='f' d='M42 28h36l8 46c2 22-6 36-26 36S32 96 34 74Z'/><path class='d' d='M60 30v10M60 46v8'/><circle class='s' cx='45' cy='56' r='4.5'/><circle class='s' cx='75' cy='56' r='4.5'/><circle class='s' cx='52' cy='96' r='3.5'/><circle class='s' cx='68' cy='96' r='3.5'/><path d='M40 84h40'/>",
+ "donkey": "<path class='f' d='M47 38C30 32 22 14 28 6c10 2 24 14 28 32Z'/><path class='f' d='M73 38c17-6 25-24 19-32-10 2-24 14-28 32Z'/><path class='f' d='M42 34h36l8 40c2 22-6 34-26 34S32 96 34 74Z'/><path class='f' d='M40 84h40v6c0 12-8 18-20 18s-20-6-20-18Z'/><circle class='s' cx='45' cy='58' r='4.5'/><circle class='s' cx='75' cy='58' r='4.5'/><circle class='s' cx='52' cy='96' r='3.5'/><circle class='s' cx='68' cy='96' r='3.5'/>",
+ "goat": "<path class='f' d='M46 34C28 34 18 20 22 6c18 2 32 12 34 28Z'/><path class='f' d='M74 34c18 0 28-14 24-28-18 2-32 12-34 28Z'/><path class='f' d='M42 32h36l6 40c2 20-6 32-24 32S34 92 36 72Z'/><path class='f' d='M38 46 14 42l8 16 18 0Z'/><path class='f' d='M82 46l24-4-8 16-18 0Z'/><circle class='s' cx='48' cy='58' r='4.5'/><circle class='s' cx='72' cy='58' r='4.5'/><path class='d' d='M54 92h12'/><path d='M54 104l6 12 6-12'/>",
+ "bear": "<circle class='f' cx='28' cy='30' r='16'/><circle class='f' cx='92' cy='30' r='16'/><path class='f' d='M60 22c26 0 44 18 44 42s-18 44-44 44S16 88 16 64 34 22 60 22Z'/><path class='f' d='M42 80c0-8 8-14 18-14s18 6 18 14-8 14-18 14-18-6-18-14Z'/><circle class='s' cx='42' cy='54' r='4.5'/><circle class='s' cx='78' cy='54' r='4.5'/><path class='s' d='M53 72h14l-7 8Z'/><path d='M60 80v6M60 86q-6 5-10 2M60 86q6 5 10 2'/>",
+ "panda": "<circle class='s' cx='28' cy='30' r='15'/><circle class='s' cx='92' cy='30' r='15'/><path class='f' d='M60 22c26 0 44 18 44 42s-18 44-44 44S16 88 16 64 34 22 60 22Z'/><path class='f' d='M38 50c8-6 16 0 14 10-2 10-12 10-16 2-2-4-1-9 2-12Z'/><path class='f' d='M82 50c-8-6-16 0-14 10 2 10 12 10 16 2 2-4 1-9-2-12Z'/><circle class='s' cx='44' cy='57' r='3.5'/><circle class='s' cx='76' cy='57' r='3.5'/><path class='s' d='M53 74h14l-7 8Z'/><path d='M60 82v6M60 88q-6 5-10 2M60 88q6 5 10 2'/>",
+ "monkey": "<circle class='f' cx='14' cy='62' r='13'/><circle class='f' cx='106' cy='62' r='13'/><path class='f' d='M60 14c26 0 42 16 42 42s-16 50-42 50-42-24-42-50S34 14 60 14Z'/><path class='d' d='M38 52c0-12 10-14 22-4 12-10 22-8 22 4 0 8-6 12-12 16 8 4 10 12 6 20-6 8-30 8-36 0-4-8-2-16 6-20-6-4-8-8-8-16Z'/><circle class='s' cx='50' cy='54' r='4'/><circle class='s' cx='70' cy='54' r='4'/><circle class='s' cx='56' cy='76' r='2.5'/><circle class='s' cx='64' cy='76' r='2.5'/><path d='M50 90q10 6 20 0'/>",
+ "elephant": "<path class='f' d='M32 28C8 20 2 52 10 74c5 12 18 10 24 0Z'/><path class='f' d='M88 28c24-8 30 24 22 46-5 12-18 10-24 0Z'/><path class='f' d='M34 20c8-8 44-8 52 0 6 6 6 22 2 36-3 10-8 14-12 18H44c-4-4-9-8-12-18-4-14-4-30 2-36Z'/><path class='f' d='M48 66h24v34c0 10-6 14-12 14s-12-4-12-14Z'/><circle class='s' cx='46' cy='46' r='4.5'/><circle class='s' cx='74' cy='46' r='4.5'/><path class='d' d='M48 82h24M48 94h24'/>",
+ "giraffe": "<path d='M50 22V10M70 22V10'/><circle class='s' cx='50' cy='8' r='5'/><circle class='s' cx='70' cy='8' r='5'/><path class='f' d='M42 38 20 32l8 16 14-2ZM78 38l22-6-8 16-14-2Z'/><path class='f' d='M42 24h36l4 36c0 12-4 20-10 24H48c-6-4-10-12-10-24Z'/><path class='f' d='M48 84 40 114h40l-8-30'/><circle class='s' cx='49' cy='48' r='4.5'/><circle class='s' cx='71' cy='48' r='4.5'/><path class='d' d='M48 70h24'/><circle class='s' cx='53' cy='99' r='3.5'/><circle class='s' cx='67' cy='93' r='3.5'/>",
+ "camel": "<path d='M38 86v24M52 86v24M82 86v24M96 86v24'/><path class='f' d='M32 72c0-6 6-10 12-10 2-14 16-18 22-6 4-12 20-14 24 0 8-2 14 4 14 12 0 6-2 10-4 14H36c-2-2-4-6-4-10Z'/><path class='f' d='M34 70 46 66 36 30 18 36Z'/><path class='f' d='M6 30c0-8 6-12 14-12h12c6 0 8 4 6 10l-8 10H12c-4 0-6-4-6-8Z'/><circle class='s' cx='24' cy='26' r='3'/><path class='d' d='M10 34h10'/><path class='d' d='M110 76v18'/>",
+ "tiger": "<circle class='f' cx='26' cy='30' r='13'/><circle class='f' cx='94' cy='30' r='13'/><path class='f' d='M60 20c28 0 46 16 46 42 0 26-18 46-46 46S14 88 14 62 32 20 60 20Z'/><path class='d' d='M60 22v14M46 24l5 12M74 24l-5 12M14 56l14 4M16 74l14-3M106 56l-14 4M104 74l-14-3'/><circle class='s' cx='44' cy='56' r='4.5'/><circle class='s' cx='76' cy='56' r='4.5'/><path class='s' d='M54 70h12l-6 7Z'/><path d='M60 77v6M60 83q-8 7-14 3M60 83q8 7 14 3'/>",
+ "leopard": "<circle class='f' cx='26' cy='30' r='13'/><circle class='f' cx='94' cy='30' r='13'/><path class='f' d='M60 20c28 0 46 16 46 42 0 26-18 46-46 46S14 88 14 62 32 20 60 20Z'/><circle class='s' cx='38' cy='38' r='3'/><circle class='s' cx='82' cy='38' r='3'/><circle class='s' cx='60' cy='32' r='3'/><circle class='s' cx='24' cy='62' r='3'/><circle class='s' cx='96' cy='62' r='3'/><circle class='s' cx='28' cy='80' r='3'/><circle class='s' cx='92' cy='80' r='3'/><path class='d' d='M44 62q-3 12 3 24M76 62q3 12-3 24'/><circle class='s' cx='44' cy='56' r='4.5'/><circle class='s' cx='76' cy='56' r='4.5'/><path class='s' d='M54 72h12l-6 7Z'/><path d='M60 79v5M60 84q-7 6-12 2M60 84q7 6 12 2'/>",
+ "deer": "<path d='M46 34C40 24 38 14 34 6M38 20 24 16M36 28 20 28M74 34c6-10 8-20 12-28M82 20l14-4M84 28l16 0'/><path class='f' d='M40 40 18 36l12 14 12-2ZM80 40l22-4-12 14-12-2Z'/><path class='f' d='M40 34h40l-6 44c-1 16-8 28-14 28s-13-12-14-28Z'/><circle class='s' cx='49' cy='58' r='4.5'/><circle class='s' cx='71' cy='58' r='4.5'/><circle class='s' cx='60' cy='98' r='5.5'/>",
+ "pig": "<path class='f' d='M20 38 36 14 52 28Z'/><path class='f' d='M100 38 84 14 68 28Z'/><path class='f' d='M60 24c26 0 42 16 42 40 0 26-18 42-42 42S18 90 18 64 34 24 60 24Z'/><rect class='f' x='40' y='66' width='40' height='28' rx='14'/><circle class='s' cx='52' cy='80' r='3.8'/><circle class='s' cx='68' cy='80' r='3.8'/><circle class='s' cx='42' cy='52' r='4.5'/><circle class='s' cx='78' cy='52' r='4.5'/>",
+ "koala": "<circle class='f' cx='22' cy='36' r='20'/><circle class='d' cx='22' cy='36' r='9'/><circle class='f' cx='98' cy='36' r='20'/><circle class='d' cx='98' cy='36' r='9'/><path class='f' d='M60 24c26 0 42 16 42 40 0 26-18 42-42 42S18 90 18 64 34 24 60 24Z'/><path class='s' d='M52 62h16c4 0 6 6 4 12-2 6-6 8-12 8s-10-2-12-8c-2-6 0-12 4-12Z'/><circle class='s' cx='40' cy='52' r='4.5'/><circle class='s' cx='80' cy='52' r='4.5'/><path d='M60 84v6M60 90q-6 4-10 1M60 90q6 4 10 1'/>",
+ "squirrel": "<path class='f' d='M62 96c20 6 44-14 38-44-3-14-14-26-30-26 12 12 14 30-6 48Z'/><path class='f' d='M30 54c4-8 26-8 32 2 6 12 4 32-6 42-10 8-26 6-30-8-4-12-4-26 4-36Z'/><circle class='f' cx='38' cy='36' r='15'/><path class='f' d='M42 24 52 10 54 28Z'/><circle class='s' cx='32' cy='33' r='3.2'/><circle class='s' cx='24' cy='40' r='3'/><path class='d' d='M40 74q8 4 8 16'/><path d='M42 104h14'/>",
+ "hedgehog": "<path class='f' d='M14 84 20 66 14 56 28 54 28 40 42 44 48 30 58 38 66 26 72 40 86 34 86 48 100 46 96 58 108 64 100 74 108 86Z'/><path class='f' d='M8 88c2-10 10-16 24-16 6 8 6 16 0 22-14 2-22 0-24-6Z'/><circle class='s' cx='9' cy='84' r='3.5'/><circle class='s' cx='24' cy='80' r='3.5'/><path d='M46 98v10M80 98v10'/>",
+ "bat": "<path class='f' d='M48 52C36 36 22 30 6 32c6 8 6 16 2 24 8-2 14 2 16 10 6-6 12-6 18 0 2-6 4-10 6-14Z'/><path class='f' d='M72 52c12-16 26-22 42-20-6 8-6 16-2 24-8-2-14 2-16 10-6-6-12-6-18 0-2-6-4-10-6-14Z'/><path class='f' d='M60 34c8 0 12 8 12 20v28c0 8-6 14-12 14s-12-6-12-14V54c0-12 4-20 12-20Z'/><path class='f' d='M50 38 46 20l12 12ZM70 38l4-18-12 12Z'/><circle class='s' cx='55' cy='52' r='3'/><circle class='s' cx='65' cy='52' r='3'/><path class='d' d='M55 66l2 4 3-3 3 3 2-4'/>",
+ "rhino": "<path class='f' d='M36 32 24 10 46 22ZM84 32l12-22-22 12Z'/><path class='f' d='M32 40c0-14 12-22 28-22s28 8 28 22l6 36c2 22-10 34-34 34S24 98 26 76Z'/><path class='f' d='M50 72 60 30 70 72Z'/><circle class='s' cx='38' cy='56' r='4'/><circle class='s' cx='82' cy='56' r='4'/><circle class='s' cx='47' cy='94' r='3.5'/><circle class='s' cx='73' cy='94' r='3.5'/>",
+ "hippo": "<circle class='f' cx='38' cy='30' r='12'/><circle class='f' cx='82' cy='30' r='12'/><path class='f' d='M20 62c0-24 18-34 40-34s40 10 40 34v24c0 14-12 22-40 22S20 100 20 86Z'/><circle class='s' cx='38' cy='30' r='4'/><circle class='s' cx='82' cy='30' r='4'/><circle class='s' cx='46' cy='72' r='4'/><circle class='s' cx='74' cy='72' r='4'/><path d='M28 92h64'/><path class='d' d='M10 46l8 4M110 46l-8 4'/>",
+ "gorilla": "<path class='f' d='M60 14c22 0 36 10 38 26 8 6 10 18 8 30-2 22-18 38-46 38S16 92 14 70c-2-12 0-24 8-30 2-16 16-26 38-26Z'/><path class='d' d='M32 50q28-16 56 0'/><circle class='s' cx='46' cy='58' r='4.5'/><circle class='s' cx='74' cy='58' r='4.5'/><circle class='s' cx='55' cy='76' r='2.8'/><circle class='s' cx='65' cy='76' r='2.8'/><path d='M42 90q18 10 36 0'/>",
+ "unicorn": "<path class='f' d='M38 36 26 18 50 32Z'/><path class='f' d='M82 36 94 18 70 32Z'/><path class='f' d='M42 32h36l8 42c2 22-6 36-26 36S32 96 34 74Z'/><path class='f' d='M54 32 60 2 66 32Z'/><path class='d' d='M55 22l9-3M56 13l7-2'/><circle class='s' cx='45' cy='58' r='4.5'/><circle class='s' cx='75' cy='58' r='4.5'/><circle class='s' cx='52' cy='98' r='3.5'/><circle class='s' cx='68' cy='98' r='3.5'/><path class='d' d='M98 50l3 7 7 3-7 3-3 7-3-7-7-3 7-3Z'/>",
+ "chicken": "<path class='f' d='M26 28 30 14 36 22 41 12 46 24Z'/><circle class='f' cx='36' cy='38' r='14'/><path class='s' d='M24 36 8 40l16 6Z'/><path class='f' d='M28 50c-3 10 3 14 7 9Z'/><path class='f' d='M36 52c10-4 34-4 46 8 10 10 8 26-2 34-10 8-30 6-40-4Z'/><path class='f' d='M80 62 104 34 108 62 102 84 84 84Z'/><circle class='s' cx='32' cy='35' r='3'/><path class='d' d='M52 70q12 8 24 0'/><path d='M54 94v14M70 94v14M50 108h8M66 108h8'/>",
+ "chick": "<path d='M54 28q4-12 12 0M60 26v-8'/><circle class='f' cx='60' cy='66' r='36'/><path class='s' d='M52 62h16l-8 11Z'/><circle class='s' cx='44' cy='54' r='4'/><circle class='s' cx='76' cy='54' r='4'/><path class='d' d='M22 70q-8 10 2 20M98 70q8 10-2 20'/><path d='M48 102v8M72 102v8M42 110h12M66 110h12'/>",
+ "duck": "<path class='f' d='M36 52c-4 14 2 36 24 42 22 6 44-6 44-26-12 6-22 0-24-12-4-12-24-18-44-4Z'/><circle class='f' cx='38' cy='38' r='15'/><path class='s' d='M24 38 6 42l18 8Z'/><circle class='s' cx='36' cy='33' r='3'/><path class='d' d='M62 74q12 6 24-2'/><path class='d' d='M10 108q8-6 16 0 8 6 16 0 8-6 16 0 8 6 16 0 8-6 16 0'/>",
+ "swan": "<path class='f' d='M30 88c0-14 14-24 32-24 22 0 38 8 38 22 0 10-14 18-34 18S30 98 30 88Z'/><path class='f' d='M36 76c-10-14-10-36 4-44 8-4 18 0 16 10-2 6-8 8-8 16 0 8 4 12 10 14Z'/><path class='s' d='M38 30 22 34l16 6Z'/><circle class='s' cx='46' cy='34' r='2.8'/><path class='d' d='M62 84q14 8 28 0'/>",
+ "eagle": "<path class='f' d='M54 46C40 30 24 28 6 36c8 4 12 10 12 18 8-2 14 2 18 10 6-6 14-8 20-6Z'/><path class='f' d='M66 46c14-16 30-18 48-10-8 4-12 10-12 18-8-2-14 2-18 10-6-6-14-8-20-6Z'/><path class='d' d='M16 44l14 8M12 54l16 6M104 44l-14 8M108 54l-16 6'/><path class='f' d='M52 30c0-8 4-12 8-12s8 4 8 12v26c0 10-4 20-8 28-4-8-8-18-8-28Z'/><path class='f' d='M50 84h20l6 26H44Z'/><path class='s' d='M55 26h10l-5 12Z'/><circle class='s' cx='56' cy='24' r='2'/><circle class='s' cx='64' cy='24' r='2'/>",
+ "owl": "<path class='f' d='M32 30c0-10 8-16 16-12l12 6 12-6c8-4 16 2 16 12v46c0 16-14 28-28 28S32 92 32 76Z'/><circle class='f' cx='46' cy='52' r='14'/><circle class='f' cx='74' cy='52' r='14'/><circle class='s' cx='46' cy='52' r='5'/><circle class='s' cx='74' cy='52' r='5'/><path class='s' d='M54 64h12l-6 12Z'/><path class='d' d='M46 88q14 8 28 0M50 100q10 6 20 0'/><path d='M46 110h10M64 110h10'/>",
+ "parrot": "<path class='f' d='M40 48c-4 24-2 40 14 52l10 12 4-14c8-16 4-38-8-50Z'/><circle class='f' cx='54' cy='34' r='18'/><path class='s' d='M38 28c-14-4-20 8-14 20 6-4 12-8 14-14Z'/><circle class='s' cx='54' cy='30' r='3.5'/><path class='d' d='M58 64q10 12 6 30M44 70q8 6 8 20'/><path d='M82 98h28'/>",
+ "peacock": "<path class='f' d='M8 74C8 36 30 10 60 10s52 26 52 64Z'/><path class='d' d='M60 70 16 48M60 70 30 22M60 70 60 12M60 70 90 22M60 70 104 48'/><circle class='s' cx='60' cy='24' r='5'/><circle class='s' cx='32' cy='34' r='5'/><circle class='s' cx='88' cy='34' r='5'/><circle class='s' cx='18' cy='56' r='5'/><circle class='s' cx='102' cy='56' r='5'/><path class='f' d='M60 114c-12 0-14-24-12-40 2-8 6-12 12-12s10 4 12 12c2 16 0 40-12 40Z'/><circle class='f' cx='60' cy='56' r='9'/><path d='M60 47v-8M56 40l4-6 4 6'/><path class='s' d='M56 58h8l-4 6Z'/>",
+ "penguin": "<path class='f' d='M60 10c-16 0-26 14-26 34 0 14-6 22-6 40 0 16 14 26 32 26s32-10 32-26c0-18-6-26-6-40 0-20-10-34-26-34Z'/><path class='d' d='M46 56c0 22 4 38 14 46 10-8 14-24 14-46 0-8-6-14-14-14S46 48 46 56Z'/><circle class='s' cx='50' cy='32' r='3.5'/><circle class='s' cx='70' cy='32' r='3.5'/><path class='s' d='M54 38h12l-6 10Z'/><path d='M30 62 16 88M90 62l14 26M44 112h14M62 112h14'/>",
+ "dove": "<path class='f' d='M14 74c6-12 20-20 34-16 6-12 22-26 46-30-2 16-10 30-24 38 8 2 18 0 26-6-4 18-22 30-44 30-14 4-28 2-38-4-2-4-2-8 0-12Z'/><circle class='f' cx='30' cy='56' r='11'/><path class='s' d='M20 56 6 60l14 4Z'/><circle class='s' cx='28' cy='53' r='2.8'/><path class='d' d='M58 66q10-14 26-22M66 76q12-8 26-12'/>",
+ "flamingo": "<path class='f' d='M44 60c8-8 28-8 38 4 4 8-2 18-12 20H48c-8-4-10-14-4-24Z'/><path d='M46 62C26 56 28 28 44 22c8-3 16 4 14 12'/><path class='s' d='M56 28l12 6-12 4Z'/><circle class='s' cx='47' cy='28' r='2.5'/><path d='M62 84v26M72 84v20l8 6M56 110h12'/><path class='d' d='M78 70q8 4 16 0'/>",
+ "stork": "<path class='f' d='M30 58c10-10 40-10 54 4 6 8 2 20-10 24H40c-10-4-14-16-10-28Z'/><path d='M36 58 30 30'/><circle class='f' cx='30' cy='24' r='8'/><path class='s' d='M24 22 2 26l22 4Z'/><circle class='s' cx='30' cy='22' r='2.5'/><path d='M52 86v24M66 86v18M48 110h10M62 104h10'/><path class='d' d='M84 66l22 10-8 4'/>",
+ "crow": "<circle class='f' cx='34' cy='46' r='13'/><path class='s' d='M22 44 4 50l18 4Z'/><circle class='s' cx='31' cy='43' r='3'/><path class='f' d='M34 56c14-8 36-6 48 8l22 10-24 4c-8 14-24 20-40 14-8-6-10-20-6-36Z'/><path class='d' d='M60 72q14 4 26 0'/><path d='M54 94v10M68 92v12'/><path d='M12 108h96'/>",
+ "hoopoe": "<path class='f' d='M30 36 22 14 32 24 36 8 42 24 50 12 50 36Z'/><circle class='f' cx='38' cy='46' r='13'/><path d='M26 46C14 48 8 54 4 62'/><circle class='s' cx='36' cy='43' r='3'/><path class='f' d='M40 56c14-6 34-4 44 10l20 8-22 6c-6 14-22 22-38 16-10-6-10-24-4-40Z'/><path class='d' d='M56 68h26M54 78h26M52 88h24'/><path d='M52 98v10M66 98v10'/>",
+ "nightingale": "<circle class='f' cx='40' cy='46' r='13'/><path class='s' d='M28 43 10 38l18 8ZM28 49l-18 6 18 0Z'/><circle class='s' cx='40' cy='42' r='3'/><path class='f' d='M38 56c14-8 34-6 44 8l18 8-20 4c-6 14-20 20-34 14-8-6-10-18-8-34Z'/><path d='M52 96v10M66 96v10'/><circle class='s' cx='82' cy='30' r='4.5'/><path d='M86 30V12l12 4'/><circle class='s' cx='100' cy='46' r='3.5'/><path d='M103 46V32l9 3'/>",
+ "phoenix": "<path d='M34 28c-4-8 0-14 4-20 2 8 8 10 6 20'/><circle class='f' cx='40' cy='38' r='11'/><path class='s' d='M30 36 16 40l14 4Z'/><circle class='s' cx='38' cy='35' r='2.6'/><path class='f' d='M44 46c16-4 32 4 38 20 4 12-2 26-14 32-12-4-22-14-26-28-2-8-2-18 2-24Z'/><path class='f' d='M60 54C66 38 84 24 108 24 98 40 94 56 78 68Z'/><path class='d' d='M74 48l18-12M78 58l18-10'/><path class='f' d='M66 96C56 106 38 114 16 110 30 102 48 98 64 92Z'/><path class='f' d='M72 98C72 110 62 118 46 118 54 110 62 106 68 96Z'/>",
+ "seagull": "<path class='f' d='M4 50C20 34 42 36 56 54L64 54C78 36 100 34 116 50 100 52 90 62 80 74L60 70 40 74C30 62 20 52 4 50Z'/><path class='f' d='M54 62h12l4 32-10 14-10-14Z'/><circle class='f' cx='60' cy='56' r='8'/><path class='s' d='M54 56 44 60l10 2Z'/><circle class='s' cx='58' cy='54' r='2'/>",
+ "fish": "<path class='f' d='M8 60C22 38 50 30 74 40c8 4 14 10 18 20-4 10-10 16-18 20-24 10-52 2-66-20Z'/><path class='f' d='M90 60l22-18v36Z'/><path class='d' d='M56 42 62 28 76 42M44 48q-6 12 0 24'/><circle class='s' cx='26' cy='57' r='4'/><path class='d' d='M58 56q6 4 0 8M70 56q6 4 0 8'/>",
+ "dolphin": "<path class='f' d='M6 86 22 78C26 52 50 32 78 36c14 2 22 12 24 24 6-8 14-12 20-10-2 14-12 24-26 26-8 20-34 30-62 20Z'/><path class='f' d='M50 38 56 18 74 38Z'/><circle class='s' cx='34' cy='72' r='3.5'/><path class='d' d='M48 86l-8 14 18-6'/><path class='d' d='M10 86q8 6 16 4'/>",
+ "whale": "<path class='f' d='M6 76c0-22 22-34 48-34 28 0 46 14 46 34 0 16-18 26-44 26-30 0-50-8-50-26Z'/><path class='f' d='M96 70c10-6 16-16 12-26 8 0 12 8 10 16-2 8-8 14-16 18Z'/><circle class='s' cx='28' cy='66' r='3.8'/><path class='d' d='M8 80q22 10 46 6'/><path d='M44 38c-4-8-12-10-14-20M44 38c4-8 12-10 14-20'/><path class='d' d='M56 90q-6 8-16 8'/>",
+ "shark": "<path class='f' d='M6 76C24 56 50 48 76 56c14 4 24 14 28 24l10-16v36l-10-16c-8 10-20 16-32 16-28 4-52-4-66-24Z'/><path class='f' d='M50 56 62 22 84 58Z'/><circle class='s' cx='26' cy='70' r='3.5'/><path class='d' d='M10 80l6 6 6-6 6 6 6-6 6 6'/><path class='d' d='M40 66q-4 8 0 14'/>",
+ "octopus": "<path class='f' d='M26 52c0-24 14-38 34-38s34 14 34 38c0 8-4 14-8 18H34c-4-4-8-10-8-18Z'/><path d='M36 70c-4 14-14 20-24 16M48 72c-2 14-8 26-16 32M60 72v34M72 72c2 14 8 26 16 32M84 70c4 14 14 20 24 16'/><circle class='s' cx='46' cy='48' r='5'/><circle class='s' cx='74' cy='48' r='5'/><path class='d' d='M50 62q10 6 20 0'/>",
+ "crab": "<path class='f' d='M30 66c0-14 14-22 30-22s30 8 30 22-14 22-30 22-30-8-30-22Z'/><path d='M32 58 20 44M88 58l12-14'/><path class='f' d='M20 44c-10 0-16-10-12-22 8 4 12 8 14 14 4-6 10-6 16-4-2 8-8 14-18 12Z'/><path class='f' d='M100 44c10 0 16-10 12-22-8 4-12 8-14 14-4-6-10-6-16-4 2 8 8 14 18 12Z'/><path d='M34 74 14 86M38 80 24 98M86 74l20 12M82 80l14 18'/><path d='M48 46v-10M72 46v-10'/><circle class='s' cx='48' cy='32' r='4.5'/><circle class='s' cx='72' cy='32' r='4.5'/><path class='d' d='M50 70q10 6 20 0'/>",
+ "starfish": "<path class='f' d='M60 8 73 44 112 46 82 70 92 108 60 87 28 108 38 70 8 46 47 44Z'/><circle class='d' cx='60' cy='58' r='4'/><path class='d' d='M60 30v14M32 56l12 4M88 56l-12 4M44 88l10-10M76 88 66 78'/>",
+ "jellyfish": "<path class='f' d='M20 58c0-26 18-44 40-44s40 18 40 44Z'/><path d='M30 58c-4 14 4 22 0 36M46 58c-4 14 4 26 0 44M62 58c-4 14 4 26 0 44M78 58c-4 14 4 26 0 44M92 58c-4 14 4 22 0 36'/><circle class='s' cx='46' cy='38' r='4'/><circle class='s' cx='74' cy='38' r='4'/><path class='d' d='M50 48q10 6 20 0'/>",
+ "snake": "<rect class='f' x='14' y='84' width='92' height='24' rx='12'/><rect class='f' x='24' y='62' width='72' height='24' rx='12'/><rect class='f' x='34' y='42' width='52' height='22' rx='11'/><path class='f' d='M42 44C36 36 38 20 50 14c10-5 22 0 24 12 1 8-4 14-10 18Z'/><circle class='s' cx='52' cy='26' r='3.2'/><circle class='s' cx='64' cy='26' r='3.2'/><path d='M58 38v8M58 46l-5 5M58 46l5 5'/><path class='d' d='M30 96h14M64 96h14M42 74h14M68 74h10'/>",
+ "frog": "<path class='f' d='M20 64c0-18 16-30 40-30s40 12 40 30c0 20-16 36-40 36S20 84 20 64Z'/><circle class='f' cx='38' cy='36' r='13'/><circle class='f' cx='82' cy='36' r='13'/><circle class='s' cx='38' cy='36' r='5'/><circle class='s' cx='82' cy='36' r='5'/><circle class='s' cx='54' cy='58' r='2.3'/><circle class='s' cx='66' cy='58' r='2.3'/><path d='M30 72q30 24 60 0'/><path d='M18 86 8 104l20-4M102 86l10 18-20-4'/>",
+ "lizard": "<path class='f' d='M60 6c8 0 12 8 12 16l-2 12c8 4 14 12 14 22l-2 10c-2 12-4 22-8 32-2 8-8 14-14 14s-12-6-14-14c-4-10-6-20-8-32l-2-10c0-10 6-18 14-22l-2-12c0-8 4-16 12-16Z'/><path d='M36 50 16 42 12 56 34 62M84 50l20-8 4 14-22 6M38 86 18 94l6 12 18-10M82 86l20 8-6 12-18-10'/><circle class='s' cx='54' cy='20' r='3'/><circle class='s' cx='66' cy='20' r='3'/><path class='d' d='M60 36v56M52 48h16M52 62h16M54 76h12'/>",
+ "crocodile": "<path class='f' d='M4 74c0-8 6-10 12-10h40c6-8 16-10 24-6 8-6 22-4 30 4 6 6 8 12 6 20-6-2-12 0-16 6-6-4-14-4-22 2-8 4-22 4-32-2H14C8 88 4 82 4 74Z'/><path class='d' d='M8 72l5 6 5-6 5 6 5-6 5 6 5-6M62 52l4-8 6 6 6-8 6 8 6-6 4 8'/><circle class='s' cx='62' cy='64' r='3'/><path d='M98 90l8 10M72 92l-2 10'/>",
+ "butterfly": "<path class='f' d='M58 54C50 28 20 14 10 30c-6 12 6 28 24 30 8 0 16 0 24-6Z'/><path class='f' d='M62 54C70 28 100 14 110 30c6 12-6 28-24 30-8 0-16 0-24-6Z'/><path class='f' d='M58 62c-8 2-18 6-24 12-10 12-2 30 12 30 10 0 14-14 12-42Z'/><path class='f' d='M62 62c8 2 18 6 24 12 10 12 2 30-12 30-10 0-14-14-12-42Z'/><path d='M60 40v52M60 40 50 22M60 40l10-18'/><circle class='s' cx='30' cy='36' r='4'/><circle class='s' cx='90' cy='36' r='4'/>",
+ "bee": "<path class='f' d='M46 46C36 26 22 24 22 36s14 14 24 10Z'/><path class='f' d='M74 46c10-20 24-22 24-10s-14 14-24 10Z'/><path class='f' d='M36 66c0-14 10-22 24-22s24 8 24 22-10 28-24 28-24-14-24-28Z'/><path class='d' d='M42 56h36M38 68h44M44 80h32'/><circle class='f' cx='60' cy='38' r='10'/><circle class='s' cx='56' cy='36' r='2.5'/><circle class='s' cx='64' cy='36' r='2.5'/><path d='M54 29 48 18M66 29l6-11M60 94v10'/>",
+ "ant": "<circle class='f' cx='26' cy='58' r='11'/><ellipse class='f' cx='52' cy='62' rx='11' ry='9'/><ellipse class='f' cx='84' cy='64' rx='19' ry='15'/><circle class='s' cx='22' cy='55' r='2.5'/><path d='M20 48 10 34M28 47l4-14M48 70 40 94M54 71l2 24M60 68l14 26M46 55 38 38M58 56l8-18'/>",
+ "spider": "<circle class='f' cx='60' cy='78' r='17'/><circle class='f' cx='60' cy='50' r='11'/><circle class='s' cx='55' cy='47' r='2.5'/><circle class='s' cx='65' cy='47' r='2.5'/><path d='M50 46 22 24 10 34M50 54 14 52 6 68M52 66 20 80 12 98M54 78 36 106M70 46l28-22 12 10M70 54l36-2 8 16M68 66l32 14 8 18M66 78l18 28'/><path class='d' d='M52 74q8 6 16 0M54 84q6 4 12 0'/>",
+ "ladybug": "<path class='f' d='M40 28c0-10 10-18 20-18s20 8 20 18Z'/><circle class='f' cx='60' cy='68' r='38'/><path d='M60 30v76M48 12 42 2M72 12l6-10'/><circle class='s' cx='40' cy='58' r='5'/><circle class='s' cx='80' cy='58' r='5'/><circle class='s' cx='42' cy='84' r='5'/><circle class='s' cx='78' cy='84' r='5'/>",
+ "snail": "<circle class='f' cx='70' cy='54' r='32'/><path class='d' d='M70 54m-3 0a3 3 0 1 1 6 0a9 9 0 1 1-18 0a16 16 0 1 1 32 0a23 23 0 1 1-46 0'/><path class='f' d='M10 100c0-10 10-14 24-14h66c0 10-12 16-32 16H22c-6 0-12-2-12-2Z'/><path d='M16 88 10 66M26 86 26 64'/><circle class='s' cx='10' cy='64' r='4'/><circle class='s' cx='26' cy='62' r='4'/>",
+ "scorpion": "<path class='f' d='M44 80c0-12 8-20 16-20s16 8 16 20-8 24-16 24-16-12-16-24Z'/><path d='M60 60c0-30 24-40 36-30 8 8 2 22-10 22'/><path class='s' d='M86 52 92 66 98 50Z'/><path class='f' d='M42 70C30 66 22 56 24 44 36 46 42 54 46 62Z'/><path class='f' d='M78 70c12-4 20-14 18-26-12 2-18 10-22 18Z'/><path d='M44 84 24 92M46 94 30 106M76 84l20 8M74 94l16 12'/><path class='d' d='M52 76h16M52 88h16'/>",
+ "fly": "<path class='f' d='M50 56 16 34 10 62 42 76Z'/><path class='f' d='M70 56l34-22 6 28-32 14Z'/><ellipse class='f' cx='60' cy='72' rx='13' ry='22'/><circle class='f' cx='60' cy='40' r='11'/><circle class='s' cx='53' cy='38' r='5'/><circle class='s' cx='67' cy='38' r='5'/><path d='M49 70 30 84M49 80 36 100M71 70l19 14M71 80l13 20'/><path class='d' d='M54 66h12M54 76h12'/>",
+ "grasshopper": "<path class='f' d='M22 66c6-12 22-14 34-8 12 6 24 8 38 4l14-8-6 16c-12 10-26 12-40 6-10 6-26 4-40-10Z'/><circle class='f' cx='20' cy='60' r='9'/><circle class='s' cx='17' cy='58' r='2.5'/><path d='M14 52 6 40M22 52l4-12'/><path d='M60 64 80 36 104 90'/><path d='M104 90l8 4M36 76 30 96M48 80l-2 18'/>",
+ "dragonfly": "<path d='M60 14v96'/><path class='f' d='M60 36C42 20 20 22 10 32c12 10 34 12 50 6Z'/><path class='f' d='M60 36c18-16 40-14 50-4-12 10-34 12-50 6Z'/><path class='f' d='M60 48C44 40 26 48 20 60c14 4 30 0 40-4Z'/><path class='f' d='M60 48c16-8 34 0 40 12-14 4-30 0-40-4Z'/><circle class='f' cx='60' cy='20' r='8'/><circle class='s' cx='56' cy='18' r='2.5'/><circle class='s' cx='64' cy='18' r='2.5'/>",
+ "caterpillar": "<circle class='f' cx='20' cy='82' r='10'/><circle class='f' cx='38' cy='72' r='11'/><circle class='f' cx='58' cy='66' r='12'/><circle class='f' cx='80' cy='66' r='12'/><circle class='f' cx='100' cy='74' r='13'/><circle class='s' cx='104' cy='70' r='2.8'/><path d='M104 62 108 50M96 62l-2-12'/><path class='d' d='M20 92v8M38 83v10M58 78v14M80 78v14'/>",
+ "ostrich": "<path class='f' d='M96 62 112 48 114 74 102 84Z'/><path class='f' d='M28 62C24 46 26 30 30 22h12c2 12 2 28 2 40Z'/><circle class='f' cx='34' cy='15' r='9'/><path class='s' d='M26 14 10 16l16 6Z'/><circle class='s' cx='36' cy='12' r='2.5'/><path class='f' d='M26 74c0-14 16-22 36-22s40 8 40 22-16 24-40 24-36-10-36-24Z'/><path class='d' d='M54 70q14 8 30 0'/><path d='M54 96v14M74 96v14M48 110h12M68 110h12'/>",
+ "kangaroo": "<path d='M42 20 34 2M50 18 58 4'/><circle class='f' cx='46' cy='30' r='13'/><circle class='s' cx='33' cy='34' r='3.2'/><circle class='s' cx='44' cy='27' r='2.6'/><path class='f' d='M44 42c-8 18-10 38 4 50h28c10-14 8-36-6-48Z'/><path class='f' d='M76 92C92 98 108 106 114 116 96 116 80 108 68 98Z'/><path class='d' d='M50 58l-12 8M58 58l-6 10M52 74q10 8 20 0'/><path d='M54 92v14l-12 6'/>",
+ "seal": "<path class='f' d='M6 84c0-18 18-32 44-32 16 0 28 6 36 14l24-6-10 18 10 18-26-2c-8 10-22 16-38 16-24 0-40-10-40-26Z'/><circle class='s' cx='26' cy='72' r='3.8'/><circle class='s' cx='10' cy='80' r='3.5'/><path class='d' d='M4 90l-4 2M16 86l-8 6M22 82l-6 10'/><path class='d' d='M56 90q8 6 18 2'/>",
+ "raccoon": "<circle class='f' cx='26' cy='30' r='13'/><circle class='f' cx='94' cy='30' r='13'/><path class='f' d='M60 20c28 0 46 16 46 42 0 26-18 46-46 46S14 88 14 62 32 20 60 20Z'/><path class='d' d='M16 56c14-10 30-10 44-2 14-8 30-8 44 2l-4 16c-12 4-24 0-40-10-16 10-28 14-40 10Z'/><circle class='s' cx='42' cy='60' r='4.5'/><circle class='s' cx='78' cy='60' r='4.5'/><path class='d' d='M60 26v12'/><circle class='s' cx='60' cy='84' r='5'/><path d='M60 89v5M60 94q-6 5-10 2M60 94q6 5 10 2'/>",
+ "dragon": "<path class='f' d='M38 32 24 6 48 24ZM82 32 96 6 72 24Z'/><path class='f' d='M60 20c22 0 36 14 38 32l10 22-24 6-4 22H40l-4-22-24-6 10-22c2-18 16-32 38-32Z'/><path class='d' d='M36 44l16 6M84 44l-16 6'/><circle class='s' cx='46' cy='54' r='4'/><circle class='s' cx='74' cy='54' r='4'/><circle class='s' cx='53' cy='80' r='3'/><circle class='s' cx='67' cy='80' r='3'/><path class='d' d='M46 98l4 10 4-10M66 98l4 10 4-10'/><path class='d' d='M26 84c-8 4-14 2-18-4M94 84c8 4 14 2 18-4'/>"
+}
+
+# icon -> Persian keywords (phrases contain spaces)
+KEYWORDS = {
+ "brain": [
+  "ذهن",
+  "مغز",
+  "هوش",
+  "تمرکز",
+  "روانشناسی",
+  "ذهنیت",
+  "تفکر",
+  "شناخت",
+  "روان",
+  "روانی",
+  "پدیده",
+  "سندروم"
+ ],
+ "thought": [
+  "فکر کردن",
+  "تصور کن",
+  "فکر",
+  "تفکر",
+  "خیال",
+  "تصور",
+  "ذهنیت",
+  "اندیشه"
+ ],
+ "wallet": [
+  "کیف پول",
+  "کیفپول",
+  "هزینه",
+  "ها",
+  "خرج",
+  "کردن",
+  "بودجه",
+  "حقوق",
+  "مخارج"
+ ],
+ "coins": [
+  "سکه",
+  "سرمایه",
+  "ثروت",
+  "پول",
+  "مالی",
+  "اقتصاد",
+  "دارایی",
+  "ثروتمند"
+ ],
+ "piggy": [
+  "کنار می گذارد",
+  "کنار بگذار",
+  "ذخیره پول",
+  "صرفه جویی",
+  "پس انداز",
+  "پسانداز",
+  "کنار",
+  "میگذارد",
+  "اندوخته"
+ ],
+ "banknote": [
+  "پول نقد",
+  "برگ پول",
+  "ورق پول",
+  "اسکناس",
+  "نقدی",
+  "درآمد",
+  "دستمزد"
+ ],
+ "bank": [
+  "بانک",
+  "وام",
+  "بدهی",
+  "قسط",
+  "اعتبار",
+  "بانکی"
+ ],
+ "card": [
+  "کارت",
+  "اعتباری",
+  "پرداخت",
+  "کارتی"
+ ],
+ "chart_bar": [
+  "آمار",
+  "نمودار",
+  "داده",
+  "گزارش",
+  "تحلیل",
+  "بازده"
+ ],
+ "growth": [
+  "افزایش درآمد",
+  "دو برابر",
+  "رشد",
+  "پیشرفت",
+  "افزایش",
+  "توسعه",
+  "بهبود",
+  "صعود",
+  "ترقی",
+  "برابر"
+ ],
+ "chart_down": [
+  "کاهش",
+  "افت",
+  "ضرر",
+  "سقوط",
+  "ریزش",
+  "نزول",
+  "زیان",
+  "ورشکستگی"
+ ],
+ "pie": [
+  "تنوع",
+  "سهم",
+  "تقسیم",
+  "سبد",
+  "پرتفو",
+  "پرتفوی",
+  "توزیع"
+ ],
+ "calculator": [
+  "حساب و کتاب",
+  "محاسبه",
+  "حساب",
+  "حسابداری",
+  "ارقام",
+  "محاسبات",
+  "ریاضی"
+ ],
+ "percent": [
+  "درصد",
+  "تخفیف",
+  "نرخ",
+  "بهره",
+  "سود",
+  "کارمزد"
+ ],
+ "price_tag": [
+  "قیمت",
+  "برچسب",
+  "ارزان",
+  "گران"
+ ],
+ "cart": [
+  "مصرف گرایی",
+  "سبد خرید",
+  "خرید",
+  "مصرف",
+  "مشتری",
+  "سفارش"
+ ],
+ "shop": [
+  "کسب و کار",
+  "مغازه",
+  "فروشگاه",
+  "کسبوکار",
+  "تجارت",
+  "کارآفرینی",
+  "استارتاپ",
+  "بیزینس",
+  "فروش"
+ ],
+ "diamond": [
+  "الماس",
+  "گرانبها",
+  "لوکس",
+  "جواهر",
+  "ممتاز",
+  "برند",
+  "کیفیت",
+  "کمالگرایی",
+  "بینقص",
+  "بی نقص",
+  "کمال"
+ ],
+ "gold_bar": [
+  "سرمایه گذاری",
+  "طلا",
+  "شمش",
+  "طلایی",
+  "سرمایهگذاری"
+ ],
+ "hourglass": [
+  "زمان",
+  "مهلت",
+  "وقت",
+  "فرصت",
+  "دیر",
+  "تاخیر",
+  "صبر",
+  "منتظر",
+  "انتظار",
+  "عمر"
+ ],
+ "time": [
+  "ساعت",
+  "دقیقه",
+  "ثانیه",
+  "زمانبندی"
+ ],
+ "alarm": [
+  "زود بیدار",
+  "زنگ ساعت",
+  "بیدار",
+  "صبح",
+  "یادآور"
+ ],
+ "stopwatch": [
+  "زمان سنجی",
+  "سرعت",
+  "مسابقه",
+  "رکورد",
+  "سریع",
+  "تایمر"
+ ],
+ "infinity": [
+  "بی نهایت",
+  "استمرار",
+  "همیشه",
+  "بینهایت",
+  "ابدی",
+  "پایدار",
+  "پیوسته",
+  "تداوم",
+  "همیشگی",
+  "دائم"
+ ],
+ "repeat": [
+  "هر روز",
+  "تکرار",
+  "عادت",
+  "روتین",
+  "روزانه",
+  "چرخه",
+  "مداوم",
+  "دوباره",
+  "ادامه",
+  "پشتکار"
+ ],
+ "calendar": [
+  "برنامه ریزی",
+  "ماه بعد",
+  "ماه",
+  "ماهانه",
+  "تقویم",
+  "برنامهریزی",
+  "هفته",
+  "هفتگی",
+  "سال",
+  "سالانه",
+  "تاریخ"
+ ],
+ "calendar_check": [
+  "برنامه روزانه",
+  "چالش",
+  "چک",
+  "تیک",
+  "روزشمار",
+  "تکمیل"
+ ],
+ "sunrise": [
+  "شروع روز",
+  "صبح",
+  "طلوع",
+  "صبحگاهی",
+  "سحر",
+  "آغاز",
+  "فردا"
+ ],
+ "sun": [
+  "خورشید",
+  "آفتاب",
+  "روشنایی",
+  "روز",
+  "آفتابی",
+  "گرما",
+  "نور"
+ ],
+ "moon": [
+  "ماه کامل",
+  "نیمه شب",
+  "مهتاب",
+  "هلال",
+  "شب",
+  "شبانه"
+ ],
+ "sleep": [
+  "استراحت شبانه",
+  "اتاق خواب",
+  "بی خوابی",
+  "خواب",
+  "خوابیدن",
+  "بیخوابی",
+  "چرت",
+  "تخت"
+ ],
+ "sleep_symbol": [
+  "خواب آلودگی",
+  "خواب آلود",
+  "نماد خواب",
+  "zzz"
+ ],
+ "target": [
+  "هدف",
+  "هدفگذاری",
+  "گذاری",
+  "نتیجه",
+  "اولویت",
+  "مقصد",
+  "هدفمند",
+  "موفقیت"
+ ],
+ "flag": [
+  "نقطه شروع",
+  "خط پایان",
+  "ماموریت",
+  "پرچم",
+  "پیشرو",
+  "مأموریت"
+ ],
+ "mountain": [
+  "قله",
+  "صعود",
+  "سخت",
+  "دشوار",
+  "کوه",
+  "کوهنوردی",
+  "بلندپروازی",
+  "مانع",
+  "موانع",
+  "چالش",
+  "پشتکار"
+ ],
+ "stairs": [
+  "قدم به قدم",
+  "گام به گام",
+  "به تدریج",
+  "گام",
+  "قدم",
+  "پله",
+  "مرحله",
+  "مراحل",
+  "تدریجی"
+ ],
+ "ladder": [
+  "مسیر شغلی",
+  "نردبان",
+  "شغلی",
+  "ارتقا"
+ ],
+ "trophy": [
+  "پیروزی",
+  "جایزه",
+  "قهرمان",
+  "دستاورد",
+  "برنده",
+  "قهرمانی",
+  "جام",
+  "فتح",
+  "موفقیت",
+  "به دست آوردی",
+  "به دست آورده"
+ ],
+ "medal": [
+  "مدال",
+  "رتبه",
+  "افتخار",
+  "برتر",
+  "نخست",
+  "عالی",
+  "ماهر",
+  "توانایی",
+  "استعداد",
+  "شایستگی",
+  "لیاقت"
+ ],
+ "podium": [
+  "رقابت",
+  "جایگاه",
+  "رده",
+  "رقیب",
+  "پیشتاز"
+ ],
+ "crown": [
+  "رهبری",
+  "رهبر",
+  "مدیر",
+  "مدیریت",
+  "نفوذ",
+  "اثرگذاری",
+  "پادشاه",
+  "برتری",
+  "شاه"
+ ],
+ "rocket": [
+  "اندازی",
+  "راهاندازی",
+  "جهش",
+  "اوج",
+  "پرتاب",
+  "انقلاب",
+  "شتاب"
+ ],
+ "bulb": [
+  "راه حل",
+  "ایده",
+  "خلاقیت",
+  "الهام",
+  "راهکار",
+  "نوآوری",
+  "بینش",
+  "کشف",
+  "ابتکار"
+ ],
+ "book": [
+  "کتاب",
+  "مطالعه",
+  "آموزش",
+  "دانش",
+  "درس",
+  "یادگیری",
+  "دوره",
+  "کلاس",
+  "آموزشی"
+ ],
+ "grad_cap": [
+  "دانشگاه",
+  "تحصیل",
+  "مدرک",
+  "دانشجو",
+  "علم",
+  "تخصص",
+  "مهارت",
+  "تحصیلات"
+ ],
+ "pencil": [
+  "نوشتن",
+  "بنویس",
+  "یادداشت",
+  "نوشته",
+  "قلم",
+  "ثبت",
+  "مداد",
+  "نویسنده",
+  "متن"
+ ],
+ "checklist": [
+  "نقشه راه",
+  "چک لیست",
+  "برنامه",
+  "لیست",
+  "کارها",
+  "وظیفه",
+  "وظایف",
+  "فهرست"
+ ],
+ "magnifier": [
+  "جستجو",
+  "بررسی",
+  "دقت",
+  "جزئیات",
+  "تحقیق",
+  "نکته",
+  "انتقاد",
+  "نقد",
+  "بازخورد",
+  "ایراد"
+ ],
+ "fire": [
+  "انگیزه",
+  "شور",
+  "اشتیاق",
+  "آتش",
+  "داغ",
+  "هیجان",
+  "تلاش",
+  "پرانرژی"
+ ],
+ "sprout": [
+  "رشد شخصی",
+  "بذر",
+  "جوانه",
+  "کاشتن",
+  "پرورش",
+  "بالندگی",
+  "نهال"
+ ],
+ "tree": [
+  "دراز مدت",
+  "درخت",
+  "ریشه",
+  "پایه",
+  "ثمر",
+  "میوه",
+  "بلندمدت"
+ ],
+ "drop": [
+  "قطره قطره",
+  "قطره",
+  "آب",
+  "جریان",
+  "نقدینگی",
+  "جاری"
+ ],
+ "battery": [
+  "شارژ",
+  "خستگی",
+  "باتری",
+  "نیرو",
+  "توان",
+  "قدرت",
+  "انرژی"
+ ],
+ "heartbeat": [
+  "سلامت",
+  "سلامتی",
+  "قلب",
+  "ورزش",
+  "تندرستی",
+  "تپش",
+  "قلبی"
+ ],
+ "medical": [
+  "پزشک",
+  "درمان",
+  "دارو",
+  "بیمار",
+  "بیماری",
+  "بهداشت",
+  "مراقبت"
+ ],
+ "runner": [
+  "فعالیت بدنی",
+  "دویدن",
+  "دونده",
+  "حرکت",
+  "تمرین",
+  "ماراتن"
+ ],
+ "dumbbell": [
+  "تمرین قدرتی",
+  "دمبل",
+  "وزنه",
+  "بدنسازی",
+  "باشگاه",
+  "عضله"
+ ],
+ "apple": [
+  "غذای سالم",
+  "تغذیه",
+  "غذا",
+  "میوه",
+  "رژیم",
+  "خوراک",
+  "سیب"
+ ],
+ "coffee": [
+  "قهوه",
+  "چای",
+  "صبحانه",
+  "نوشیدنی",
+  "کافه",
+  "فنجان"
+ ],
+ "people": [
+  "آدم ها",
+  "تیم",
+  "گروه",
+  "جمع",
+  "جمعیت",
+  "افراد",
+  "آدمها",
+  "مردم",
+  "همکاران",
+  "جامعه",
+  "دیگران"
+ ],
+ "person": [
+  "نفر دوم",
+  "نفر اول",
+  "نفر",
+  "فرد",
+  "شخص",
+  "خودت",
+  "انسان",
+  "کسی",
+  "آدم"
+ ],
+ "woman": [
+  "زن",
+  "زنان",
+  "زنانه",
+  "خانم",
+  "دختر",
+  "دختران",
+  "بانوان"
+ ],
+ "man": [
+  "مرد",
+  "مردان",
+  "مردها",
+  "مردانه",
+  "آقا",
+  "آقایان",
+  "پسر",
+  "پسران"
+ ],
+ "handshake": [
+  "دست دادن",
+  "مشارکت",
+  "توافق",
+  "همکاری",
+  "معامله",
+  "قرارداد",
+  "شراکت",
+  "پیمان",
+  "اعتماد",
+  "قول",
+  "وعده",
+  "پذیرش",
+  "پذیرفتن"
+ ],
+ "heart": [
+  "عشق",
+  "علاقه",
+  "محبت",
+  "احساس",
+  "عاطفه",
+  "مهربانی",
+  "قلب",
+  "خانواده",
+  "دوستی",
+  "رابطه",
+  "احترام",
+  "مهر",
+  "ترس",
+  "نگرانی",
+  "اضطراب",
+  "عزت نفس",
+  "خودشناسی",
+  "خودپذیری"
+ ],
+ "smile": [
+  "خنده",
+  "شادی",
+  "خوشحال",
+  "شاد",
+  "رضایت",
+  "آرامش",
+  "خوشبخت",
+  "خوشحالی",
+  "مثبت",
+  "مثبتاندیشی"
+ ],
+ "sad": [
+  "غم",
+  "ناراحت",
+  "غمگین",
+  "افسردگی",
+  "نا",
+  "امید",
+  "ناامیدی",
+  "گریه",
+  "ناراحتی",
+  "ناکافی",
+  "ناتوان",
+  "ضعف",
+  "بیارزش"
+ ],
+ "ear": [
+  "شنیدن حرف",
+  "گوش دادن",
+  "گوش",
+  "شنیدن",
+  "شنونده"
+ ],
+ "eye": [
+  "چشم",
+  "دیدن",
+  "مشاهده",
+  "توجه",
+  "آگاهی",
+  "نگاه",
+  "دید",
+  "دیده"
+ ],
+ "mask": [
+  "ظاهر و باطن",
+  "چهره واقعی",
+  "نیت پنهان",
+  "پشت چهره",
+  "لبخند",
+  "ظاهرش",
+  "فریب",
+  "ریاکار",
+  "دورویی",
+  "نقاب",
+  "تظاهر",
+  "ماسک",
+  "ایمپاستر",
+  "ایمپوستر",
+  "فریبکار",
+  "شیاد",
+  "جعلی",
+  "ساختگی"
+ ],
+ "shield": [
+  "امنیت",
+  "محافظت",
+  "حریم",
+  "حفاظت",
+  "دفاع",
+  "ایمن",
+  "اطمینان",
+  "اعتبار",
+  "اعتماد به نفس",
+  "خودباوری",
+  "خودباور"
+ ],
+ "lock": [
+  "حریم خصوصی",
+  "قفل",
+  "محرمانه",
+  "رمز",
+  "پسورد",
+  "رمزگذاری"
+ ],
+ "lock_open": [
+  "استقلال مالی",
+  "آزادی",
+  "رها",
+  "آزاد",
+  "رهایی",
+  "دسترسی",
+  "باز",
+  "کردن"
+ ],
+ "key": [
+  "کلید موفقیت",
+  "رمز موفقیت",
+  "کلید",
+  "راز",
+  "راهگشا"
+ ],
+ "door": [
+  "شروع جدید",
+  "ورود",
+  "خروج",
+  "دروازه",
+  "آستانه"
+ ],
+ "compass": [
+  "مسیر درست",
+  "جهت یابی",
+  "انتخاب",
+  "جهت",
+  "قطب",
+  "راهنما",
+  "هدایت",
+  "باور",
+  "اعتقاد",
+  "ایمان"
+ ],
+ "signpost": [
+  "مسیر زندگی",
+  "مسیر",
+  "دوراهی",
+  "تصمیم",
+  "گزینه",
+  "ها"
+ ],
+ "road": [
+  "جاده",
+  "بزرگراه",
+  "اتوبان",
+  "سفر"
+ ],
+ "map": [
+  "نقشه",
+  "برنامه",
+  "مقصد",
+  "مسیریابی"
+ ],
+ "location": [
+  "مکان",
+  "موقعیت",
+  "آدرس",
+  "لوکیشن",
+  "جایگاه",
+  "محل",
+  "منطقه"
+ ],
+ "warning": [
+  "هشدار",
+  "خطر",
+  "ریسک",
+  "احتیاط",
+  "مراقب",
+  "مواظب",
+  "خطرناک",
+  "تله",
+  "دام"
+ ],
+ "exclamation": [
+  "فراموش نکن",
+  "نکته مهم",
+  "دقت کن",
+  "مهم",
+  "توجه",
+  "حتما",
+  "اساسی",
+  "نکته"
+ ],
+ "question": [
+  "چالش",
+  "سوال",
+  "سؤال",
+  "چرا",
+  "چطور",
+  "چگونه",
+  "پرسش",
+  "مشکل",
+  "شاید",
+  "آیا",
+  "ابهام"
+ ],
+ "check": [
+  "انجام شد",
+  "درست",
+  "صحیح",
+  "تایید",
+  "موفق",
+  "کامل",
+  "قبول"
+ ],
+ "cross": [
+  "غلط",
+  "اشتباه",
+  "نادرست",
+  "ممنوع",
+  "خطا",
+  "شکست",
+  "لغو",
+  "اشتباهات"
+ ],
+ "gear": [
+  "سیستم سازی",
+  "گردش کار",
+  "سیستم",
+  "فرایند",
+  "فرآیند",
+  "اتوماسیون",
+  "روال",
+  "مکانیزم",
+  "ساختار",
+  "تنظیمات",
+  "بهینه"
+ ],
+ "tools": [
+  "جعبه ابزار",
+  "ابزار",
+  "آچار",
+  "چکش",
+  "تعمیر",
+  "ساختن",
+  "ساخت",
+  "اصلاح"
+ ],
+ "puzzle": [
+  "حل مسئله",
+  "پیچیده",
+  "ترکیب",
+  "معما",
+  "قطعه",
+  "قطعات",
+  "هماهنگی",
+  "اجزا"
+ ],
+ "network": [
+  "نتورک",
+  "شبکه",
+  "ارتباط",
+  "اینترنت",
+  "ارتباطات",
+  "نتورکینگ",
+  "اتصال",
+  "دیجیتال",
+  "آنلاین",
+  "فناوری",
+  "تکنولوژی"
+ ],
+ "link": [
+  "لینک",
+  "پیوند",
+  "زنجیره",
+  "وابسته",
+  "وابستگی",
+  "زنجیر",
+  "سازی"
+ ],
+ "globe": [
+  "جهان",
+  "دنیا",
+  "بین",
+  "المللی",
+  "جهانی",
+  "کره",
+  "زمین",
+  "سراسر"
+ ],
+ "laptop": [
+  "کار آنلاین",
+  "نرم افزار",
+  "وب سایت",
+  "لپ تاپ",
+  "کامپیوتر",
+  "دورکاری",
+  "وبسایت",
+  "پروژه"
+ ],
+ "code": [
+  "برنامه نویسی",
+  "کد",
+  "کدنویسی",
+  "برنامهنویس",
+  "الگوریتم",
+  "اسکریپت",
+  "api",
+  "ربات",
+  "تلگرام"
+ ],
+ "database": [
+  "پایگاه داده",
+  "داده ها",
+  "دیتا",
+  "اطلاعات",
+  "دیتابیس",
+  "آرشیو",
+  "تاریخچه"
+ ],
+ "cloud": [
+  "فضای ابری",
+  "ابر",
+  "ابری",
+  "آپلود",
+  "دانلود",
+  "هاست",
+  "سرور",
+  "سرویس",
+  "پلتفرم"
+ ],
+ "wifi": [
+  "شبکه اجتماعی",
+  "وای فای",
+  "سیگنال",
+  "آنتن",
+  "وصل"
+ ],
+ "chip": [
+  "تراشه",
+  "پردازنده",
+  "سخت",
+  "افزار",
+  "پردازش",
+  "دستگاه",
+  "ماشین"
+ ],
+ "robot": [
+  "دستیار هوشمند",
+  "هوش مصنوعی",
+  "مدل زبانی",
+  "چت بات",
+  "ربات",
+  "ai",
+  "چتبات",
+  "خودکار",
+  "اتوماتیک",
+  "هوشمند",
+  "gpt"
+ ],
+ "fingerprint": [
+  "منحصر به فرد",
+  "اثر انگشت",
+  "برند شخصی",
+  "هویت",
+  "اصالت",
+  "امضا",
+  "شخصیت"
+ ],
+ "blockchain": [
+  "قرارداد هوشمند",
+  "smart contract",
+  "بلاکچین",
+  "بلاک",
+  "چین",
+  "غیرمتمرکز",
+  "دیفای",
+  "زنجیره",
+  "بلوک",
+  "دی",
+  "سی",
+  "اسمارت",
+  "کانترکت",
+  "dapp"
+ ],
+ "bitcoin": [
+  "ارز دیجیتال",
+  "بیت کوین",
+  "رمز ارز",
+  "بیتکوین",
+  "ارزدیجیتال",
+  "کریپتو",
+  "رمزارز",
+  "اتریوم",
+  "کوین",
+  "توکن",
+  "bitcoin",
+  "btc",
+  "eth"
+ ],
+ "candles": [
+  "تحلیل تکنیکال",
+  "بازار مالی",
+  "معامله",
+  "تریدر",
+  "ترید",
+  "بازار",
+  "کندل",
+  "بورس",
+  "سهام",
+  "فارکس",
+  "نوسان"
+ ],
+ "cube": [
+  "بسته بندی",
+  "بسته",
+  "محصول",
+  "جعبه",
+  "ارسال",
+  "مکعب",
+  "ماژول",
+  "بلوک"
+ ],
+ "layers": [
+  "چند لایه",
+  "لایه",
+  "ها",
+  "سطح",
+  "سطوح",
+  "پشته"
+ ],
+ "funnel": [
+  "کانال فروش",
+  "قیف فروش",
+  "فیلتر",
+  "قیف",
+  "جذب",
+  "غربال",
+  "حذف"
+ ],
+ "megaphone": [
+  "اطلاع رسانی",
+  "جذب مخاطب",
+  "تبلیغ",
+  "بازاریابی",
+  "محتواسازی",
+  "معرفی",
+  "کمپین",
+  "تبلیغات",
+  "اعلام",
+  "برندینگ"
+ ],
+ "speaker": [
+  "صدای بلند",
+  "بلندگو",
+  "اسپیکر",
+  "صدا"
+ ],
+ "microphone": [
+  "صحبت کردن",
+  "میکروفون",
+  "سخنرانی",
+  "پادکست",
+  "مصاحبه",
+  "سخنران",
+  "بیان",
+  "ارائه"
+ ],
+ "dialog": [
+  "پرسش و پاسخ",
+  "گفت وگو",
+  "گفتگو",
+  "مذاکره",
+  "بحث",
+  "مکالمه",
+  "بازخورد",
+  "نظر دیگران"
+ ],
+ "chat": [
+  "پیام",
+  "محتوا",
+  "نظر",
+  "کامنت",
+  "دایرکت",
+  "چت",
+  "پیامک",
+  "صحبت",
+  "متن",
+  "حرف",
+  "کلام"
+ ],
+ "phone": [
+  "تماس",
+  "تلفن",
+  "پیگیری",
+  "فالوآپ",
+  "پاسخگویی",
+  "زنگ",
+  "مشاوره"
+ ],
+ "mobile": [
+  "شبکه های اجتماعی",
+  "موبایل",
+  "گوشی",
+  "اپلیکیشن",
+  "اپ",
+  "تلگرام",
+  "اینستاگرام",
+  "نوتیفیکیشن"
+ ],
+ "envelope": [
+  "ایمیل",
+  "نامه",
+  "پست",
+  "خبرنامه",
+  "نگاری",
+  "صندوق"
+ ],
+ "send": [
+  "ارسال",
+  "بفرست",
+  "انتقال",
+  "منتشر",
+  "انتشار",
+  "ریل",
+  "پست"
+ ],
+ "share": [
+  "اشتراک گذاری",
+  "به اشتراک",
+  "اشتراک",
+  "پخش"
+ ],
+ "bell": [
+  "اعلان",
+  "نوتیف",
+  "یادآوری",
+  "اطلاع",
+  "فالو"
+ ],
+ "thumbs_up": [
+  "لایک",
+  "پسند",
+  "بهترین",
+  "موافق",
+  "خوب",
+  "تشویق",
+  "حمایت",
+  "تعریف",
+  "تحسین",
+  "ستایش"
+ ],
+ "video": [
+  "ویدیو",
+  "فیلم",
+  "ریلز",
+  "ریل",
+  "ضبط",
+  "فیلمبرداری",
+  "کلیپ",
+  "یوتیوب"
+ ],
+ "camera": [
+  "عکس",
+  "تصویر",
+  "دوربین",
+  "عکاسی",
+  "قاب",
+  "لحظه",
+  "خاطره",
+  "سلفی",
+  "کادر"
+ ],
+ "palette": [
+  "رنگ",
+  "طراحی",
+  "هنر",
+  "نقاشی",
+  "زیبایی",
+  "استایل",
+  "سبک",
+  "طراح",
+  "گرافیک"
+ ],
+ "music": [
+  "موسیقی",
+  "آهنگ",
+  "ریتم",
+  "نوا",
+  "نغمه",
+  "ساز",
+  "ملودی",
+  "آواز"
+ ],
+ "headphones": [
+  "کتاب صوتی",
+  "هدفون",
+  "صوتی"
+ ],
+ "gift": [
+  "هدیه",
+  "کادو",
+  "بخشش",
+  "سورپرایز",
+  "پاداش",
+  "بونوس",
+  "رایگان",
+  "بخشیدن"
+ ],
+ "waves": [
+  "فراز و نشیب",
+  "روند بازار",
+  "موج",
+  "پرنوسان",
+  "دریا",
+  "روند"
+ ],
+ "umbrella": [
+  "امنیت مالی",
+  "بیمه",
+  "پشتوانه",
+  "محافظ",
+  "پناهگاه",
+  "پوشش",
+  "سپر",
+  "سایه"
+ ],
+ "anchor": [
+  "ثبات",
+  "محکم",
+  "استوار",
+  "پایبندی",
+  "تعهد",
+  "ماندگار",
+  "لنگر"
+ ],
+ "bridge": [
+  "پل",
+  "عبور",
+  "گذار",
+  "گذر",
+  "شکاف"
+ ],
+ "boat": [
+  "کشتی",
+  "قایق",
+  "ماجراجویی",
+  "ساحل",
+  "ناخدا",
+  "بادبان"
+ ],
+ "airplane": [
+  "هواپیما",
+  "پرواز",
+  "فرودگاه",
+  "بلیط",
+  "مسافرت",
+  "مهاجرت",
+  "جهانگردی"
+ ],
+ "car": [
+  "ماشین",
+  "خودرو",
+  "رانندگی",
+  "اتومبیل",
+  "سواری"
+ ],
+ "train": [
+  "قطار",
+  "ریل",
+  "ایستگاه",
+  "ترن"
+ ],
+ "motorcycle": [
+  "موتور",
+  "موتورسیکلت",
+  "سیکلت",
+  "موتورسوار"
+ ],
+ "traffic_light": [
+  "راهنمایی و رانندگی",
+  "چراغ راهنمایی",
+  "چراغ قرمز",
+  "چراغ سبز",
+  "ترافیک"
+ ],
+ "u_turn": [
+  "دور زدن",
+  "یوتیرن",
+  "برگشت",
+  "بازگشت",
+  "تغییر",
+  "مسیر",
+  "برگرد",
+  "پشیمانی",
+  "دگرگونی"
+ ],
+ "stop_sign": [
+  "علامت ایست",
+  "ایست",
+  "توقف",
+  "متوقف",
+  "قطع",
+  "بس کن"
+ ],
+ "building": [
+  "آسمان خراش",
+  "ساختمان",
+  "برج",
+  "مجتمع",
+  "شرکت",
+  "سازمان",
+  "اداره",
+  "دفتر",
+  "کارخانه",
+  "املاک",
+  "شهر"
+ ],
+ "home": [
+  "سبک زندگی",
+  "خانه",
+  "منزل",
+  "مسکن",
+  "زندگی",
+  "کاشانه",
+  "اجاره"
+ ],
+ "cigarette": [
+  "سیگار",
+  "سیگاری",
+  "دود",
+  "فندک",
+  "تنباکو",
+  "اعتیاد",
+  "قلیان",
+  "دخانیات"
+ ],
+ "scales": [
+  "قانون",
+  "تعادل",
+  "عدالت",
+  "منصفانه",
+  "توازن",
+  "داوری",
+  "بالانس",
+  "سنجش",
+  "ترازو",
+  "مقایسه"
+ ],
+ "lightning": [
+  "برق",
+  "ناگهانی",
+  "جرقه",
+  "ضربه",
+  "شوک",
+  "فوری"
+ ],
+ "spark": [
+  "درخشان",
+  "جادو",
+  "معجزه",
+  "زیبا"
+ ],
+ "star": [
+  "ستاره",
+  "درخشش",
+  "ویژه",
+  "برجسته",
+  "خاص",
+  "نمره",
+  "امتیاز"
+ ],
+ "lion": [
+  "شیر",
+  "جنگل",
+  "نر",
+  "ماده",
+  "شجاعت",
+  "شجاع",
+  "جرات",
+  "شیر ژیان",
+  "سلطان جنگل",
+  "شیر نر",
+  "شیرها"
+ ],
+ "fox": [
+  "روباه",
+  "ها",
+  "صفت"
+ ],
+ "wolf": [
+  "گرگ",
+  "گرگها",
+  "ها",
+  "گرگینه",
+  "شغال",
+  "گرگ ها"
+ ],
+ "sheep": [
+  "گوسفند",
+  "گوسفندها",
+  "میش",
+  "بره",
+  "قوچ",
+  "بره ها",
+  "گله"
+ ],
+ "cow": [
+  "گاو",
+  "گاوها",
+  "گوساله",
+  "گاومیش",
+  "گاو نر",
+  "ورزا"
+ ],
+ "bird": [
+  "پرنده",
+  "پرندگان",
+  "بال",
+  "پرواز",
+  "آزادی",
+  "استقلال"
+ ],
+ "turtle": [
+  "آهسته و پیوسته",
+  "آرام آرام",
+  "لاک پشت",
+  "آهسته",
+  "صبوری",
+  "لاکپشت",
+  "لاک‌پشت‌ها",
+  "سنگ پشت"
+ ],
+ "flask": [
+  "آزمایش",
+  "آزمون",
+  "علمی",
+  "تست",
+  "آزمایشگاه",
+  "نمونه",
+  "امتحان"
+ ],
+ "atom": [
+  "فیزیک",
+  "اتم",
+  "کوانتوم",
+  "بنیان",
+  "اساس",
+  "بنیادی",
+  "هسته"
+ ],
+ "safe": [
+  "امنیت سرمایه",
+  "گاوصندوق",
+  "نگهداری",
+  "خزانه",
+  "صندوق"
+ ],
+ "receipt": [
+  "فاکتور",
+  "رسید",
+  "صورتحساب",
+  "قبض",
+  "پرداخت",
+  "حسابرسی",
+  "مخارج"
+ ],
+ "document": [
+  "سند",
+  "مدرک",
+  "پرونده",
+  "مقاله",
+  "مدارک",
+  "برگه",
+  "شرایط",
+  "توافقنامه",
+  "قرارداد"
+ ],
+ "newspaper": [
+  "خبر",
+  "اخبار",
+  "روزنامه",
+  "رسانه",
+  "تیتر",
+  "اطلاعیه"
+ ],
+ "bookmark": [
+  "نشانه گذاری",
+  "ذخیره کن",
+  "ذخیره",
+  "نشان",
+  "بوکمارک",
+  "نگه",
+  "دار",
+  "سیو"
+ ],
+ "user_plus": [
+  "همراه شو",
+  "دنبال کن",
+  "ثبت نام",
+  "فالو کن",
+  "عضو شو",
+  "فالو",
+  "پیوستن",
+  "عضویت"
+ ],
+ "balloon": [
+  "باد کردن",
+  "تورم",
+  "بادکنک",
+  "متورم",
+  "انبساط"
+ ],
+ "dollar": [
+  "دلار",
+  "ارز",
+  "یورو",
+  "نرخ"
+ ],
+ "gauge": [
+  "سطح انرژی",
+  "عملکرد",
+  "میزان",
+  "سنجش",
+  "شاخص",
+  "کارایی",
+  "بازدهی"
+ ],
+ "cat": ["گربه", "گربه‌ها", "گربه‌ای", "بچه گربه", "گربه سیاه", "گربه وحشی", "میو"],
+ "dog": ["سگ", "سگ‌ها", "توله", "توله سگ", "سگ نگهبان", "سگ ولگرد", "سگی"],
+ "rabbit": ["خرگوش", "خرگوش‌ها", "خرگوشی"],
+ "mouse": ["موش", "موش‌ها", "موشی", "موش صحرایی", "موش و گربه"],
+ "horse": ["اسب", "اسب‌ها", "اسبی", "اسب سواری", "اسبسواری", "سوارکار", "اسب سوار"],
+ "donkey": ["الاغ", "الاغ‌ها", "خر", "خرها"],
+ "goat": ["بز", "بزها", "بزغاله", "بز کوهی"],
+ "bear": ["خرس", "خرس‌ها", "خرس قطبی"],
+ "panda": ["پاندا", "پاندا‌ها"],
+ "monkey": ["میمون", "میمون‌ها", "بوزینه", "شامپانزه"],
+ "elephant": ["فیل", "فیل‌ها", "فیلبان", "فیلی"],
+ "giraffe": ["زرافه", "زرافه‌ها"],
+ "camel": ["شتر", "شترها", "شتر سواری", "شترسواری", "کاروان"],
+ "tiger": ["ببر", "ببرها", "ببر بنگال", "ببری"],
+ "leopard": ["پلنگ", "پلنگ‌ها", "یوزپلنگ", "یوز", "چیتا", "پلنگ صورتی"],
+ "deer": ["آهو", "آهوان", "آهوی", "گوزن", "گوزن‌ها", "آهو بره"],
+ "pig": ["خوک", "خوک‌ها", "گراز", "گرازها"],
+ "koala": ["کوآلا", "کوالا"],
+ "squirrel": ["سنجاب", "سنجاب‌ها"],
+ "hedgehog": ["جوجه تیغی", "جوجه‌تیغی", "خارپشت"],
+ "bat": ["خفاش", "خفاش‌ها", "شب پره"],
+ "rhino": ["کرگدن", "کرگدن‌ها"],
+ "hippo": ["اسب آبی", "اسب‌آبی"],
+ "gorilla": ["گوریل", "گوریل‌ها"],
+ "unicorn": ["تک شاخ", "اسب تک شاخ", "یونیکورن"],
+ "chicken": ["مرغ", "مرغ‌ها", "مرغان", "خروس", "خروس‌ها", "مرغ و خروس", "مرغ خانگی", "تخم مرغ", "مرغداری", "خروس خوان"],
+ "chick": ["جوجه", "جوجه‌ها", "جوجه اردک"],
+ "duck": ["اردک", "اردک‌ها", "غاز", "غازها"],
+ "swan": ["قو", "قوها", "دریاچه قو"],
+ "eagle": ["عقاب", "عقاب‌ها", "شاهین"],
+ "owl": ["جغد", "جغدها", "بوف", "جغد دانا"],
+ "parrot": ["طوطی", "طوطی‌ها", "مرغ سخنگو"],
+ "peacock": ["طاووس", "طاووس‌ها", "طاوس"],
+ "penguin": ["پنگوئن", "پنگوین", "پنگوئن‌ها"],
+ "dove": ["کبوتر", "کبوترها", "کبوتران", "کبوتر صلح", "کبوتر سفید", "کبوتر پران"],
+ "flamingo": ["فلامینگو", "فلامینگو‌ها"],
+ "stork": ["لک لک", "لک‌لک", "لک‌لک‌ها"],
+ "crow": ["کلاغ", "کلاغ‌ها", "زاغ", "کلاغ پر"],
+ "hoopoe": ["هدهد", "هدهدها", "منطق الطیر", "هدهد سلیمان"],
+ "nightingale": ["بلبل", "بلبل‌ها", "گل و بلبل", "بلبل زبان"],
+ "phoenix": ["ققنوس", "سیمرغ", "عنقا", "ققنوس‌ها"],
+ "seagull": ["مرغ دریایی", "مرغان دریایی", "مرغ ماهیخوار", "ماهیخوار"],
+ "fish": ["ماهی", "ماهی‌ها", "ماهیان", "ماهیگیر", "ماهیگیری", "ماهی قرمز", "تور ماهیگیری"],
+ "dolphin": ["دلفین", "دلفین‌ها"],
+ "whale": ["نهنگ", "نهنگ‌ها", "نهنگ آبی"],
+ "shark": ["کوسه", "کوسه‌ها", "کوسه ماهی"],
+ "octopus": ["اختاپوس", "اختاپوس‌ها", "هشت پا", "هشتپا"],
+ "crab": ["خرچنگ", "خرچنگ‌ها"],
+ "starfish": ["ستاره دریایی", "ستاره های دریایی"],
+ "jellyfish": ["عروس دریایی", "عروس های دریایی"],
+ "snake": ["مار", "مارها", "ماران", "افعی", "مار کبری", "مار سمی"],
+ "frog": ["قورباغه", "قورباغه‌ها", "وزغ"],
+ "lizard": ["مارمولک", "مارمولک‌ها", "سوسمار", "آفتاب پرست", "آفتاب‌پرست"],
+ "crocodile": ["تمساح", "تمساح‌ها", "کروکودیل"],
+ "butterfly": ["پروانه", "پروانه‌ها", "پروانه‌ای", "شفیره"],
+ "bee": ["زنبور", "زنبورها", "زنبور عسل", "کندو", "زنبوردار", "زنبورداری"],
+ "ant": ["مورچه", "مورچه‌ها", "مورچگان", "لانه مورچه"],
+ "spider": ["عنکبوت", "عنکبوت‌ها", "تار عنکبوت"],
+ "ladybug": ["کفشدوزک", "کفش دوزک", "کفشدوزک‌ها"],
+ "snail": ["حلزون", "حلزون‌ها"],
+ "scorpion": ["عقرب", "عقرب‌ها", "نیش عقرب"],
+ "fly": ["مگس", "مگس‌ها", "پشه", "پشه‌ها", "حشره", "حشرات"],
+ "grasshopper": ["ملخ", "ملخ‌ها", "جیرجیرک", "جیرجیرک‌ها"],
+ "dragonfly": ["سنجاقک", "سنجاقک‌ها"],
+ "caterpillar": ["کرم ابریشم", "کرم‌ها", "کرم کتاب", "کرم ابریشمی"],
+ "ostrich": ["شترمرغ", "شتر مرغ", "شترمرغ‌ها"],
+ "kangaroo": ["کانگورو", "کانگوروها"],
+ "seal": ["فوک", "فوک‌ها", "شیر دریایی", "سگ آبی"],
+ "raccoon": ["راکون", "راکون‌ها"],
+ "dragon": ["اژدها", "اژدهای", "اژدهایان"]
+}
+
+# icon -> semantic neighbours used when the best icon is already taken
+RELATED = {
+ "brain": [
+  "thought",
+  "bulb",
+  "puzzle",
+  "magnifier",
+  "atom"
+ ],
+ "thought": [
+  "brain",
+  "bulb",
+  "question",
+  "cloud"
+ ],
+ "wallet": [
+  "receipt",
+  "card",
+  "coins",
+  "banknote"
+ ],
+ "coins": [
+  "dollar",
+  "gold_bar",
+  "safe",
+  "piggy",
+  "bank"
+ ],
+ "piggy": [
+  "safe",
+  "coins",
+  "wallet",
+  "umbrella"
+ ],
+ "banknote": [
+  "dollar",
+  "coins",
+  "wallet"
+ ],
+ "growth": [
+  "chart_bar",
+  "rocket",
+  "stairs",
+  "sprout",
+  "mountain"
+ ],
+ "time": [
+  "alarm",
+  "stopwatch",
+  "hourglass",
+  "calendar"
+ ],
+ "hourglass": [
+  "time",
+  "stopwatch",
+  "alarm",
+  "calendar"
+ ],
+ "calendar": [
+  "calendar_check",
+  "sun",
+  "moon",
+  "time"
+ ],
+ "target": [
+  "compass",
+  "flag",
+  "mountain",
+  "medal"
+ ],
+ "person": [
+  "man",
+  "woman",
+  "people",
+  "thought"
+ ],
+ "people": [
+  "person",
+  "handshake",
+  "dialog",
+  "man",
+  "woman"
+ ],
+ "heart": [
+  "handshake",
+  "smile",
+  "gift",
+  "people",
+  "home"
+ ],
+ "home": [
+  "building",
+  "door",
+  "heart",
+  "coffee"
+ ],
+ "balloon": [
+  "percent",
+  "chart_bar",
+  "warning",
+  "cloud"
+ ],
+ "infinity": [
+  "repeat",
+  "anchor",
+  "turtle",
+  "link"
+ ],
+ "repeat": [
+  "infinity",
+  "calendar_check",
+  "stairs",
+  "gear"
+ ],
+ "bird": [
+  "lock_open",
+  "rocket",
+  "airplane",
+  "sunrise"
+ ],
+ "lock_open": [
+  "bird",
+  "door",
+  "key",
+  "sunrise"
+ ],
+ "crown": [
+  "trophy",
+  "medal",
+  "podium",
+  "diamond"
+ ],
+ "trophy": [
+  "medal",
+  "podium",
+  "crown",
+  "star"
+ ],
+ "bulb": [
+  "spark",
+  "thought",
+  "key",
+  "rocket"
+ ],
+ "book": [
+  "grad_cap",
+  "pencil",
+  "newspaper",
+  "bulb"
+ ],
+ "fire": [
+  "lightning",
+  "battery",
+  "rocket",
+  "runner"
+ ],
+ "robot": [
+  "chip",
+  "code",
+  "cloud",
+  "gear"
+ ],
+ "bitcoin": [
+  "blockchain",
+  "candles",
+  "coins",
+  "dollar"
+ ],
+ "candles": [
+  "chart_bar",
+  "waves",
+  "gauge",
+  "bitcoin"
+ ],
+ "road": [
+  "signpost",
+  "map",
+  "car",
+  "u_turn"
+ ],
+ "signpost": [
+  "compass",
+  "road",
+  "map",
+  "door"
+ ],
+ "question": [
+  "magnifier",
+  "thought",
+  "exclamation",
+  "puzzle"
+ ],
+ "warning": [
+  "exclamation",
+  "stop_sign",
+  "cross",
+  "umbrella"
+ ],
+ "gear": [
+  "layers",
+  "tools",
+  "cube",
+  "chip"
+ ],
+ "network": [
+  "link",
+  "globe",
+  "wifi",
+  "blockchain"
+ ],
+ "megaphone": [
+  "speaker",
+  "microphone",
+  "bell",
+  "send"
+ ],
+ "chat": [
+  "dialog",
+  "envelope",
+  "send",
+  "thumbs_up"
+ ],
+ "mask": [
+  "eye",
+  "fingerprint",
+  "ear",
+  "person"
+ ],
+ "ear": [
+  "headphones",
+  "microphone",
+  "dialog"
+ ],
+ "eye": [
+  "magnifier",
+  "camera",
+  "mask"
+ ],
+ "shield": [
+  "lock",
+  "umbrella",
+  "safe",
+  "anchor"
+ ],
+ "cat": ["dog", "tiger", "leopard", "mouse"],
+ "dog": ["wolf", "cat", "fox", "horse"],
+ "rabbit": ["mouse", "squirrel", "sheep", "chick"],
+ "mouse": ["rabbit", "squirrel", "cat", "hedgehog"],
+ "horse": ["donkey", "unicorn", "deer", "cow"],
+ "donkey": ["horse", "goat", "cow", "sheep"],
+ "goat": ["sheep", "deer", "cow", "donkey"],
+ "bear": ["panda", "gorilla", "koala", "lion"],
+ "panda": ["bear", "koala", "monkey"],
+ "monkey": ["gorilla", "bear", "koala"],
+ "elephant": ["rhino", "hippo", "giraffe", "camel"],
+ "giraffe": ["deer", "camel", "elephant"],
+ "camel": ["horse", "donkey", "elephant", "ostrich"],
+ "tiger": ["lion", "leopard", "cat"],
+ "leopard": ["tiger", "lion", "cat", "fox"],
+ "deer": ["horse", "goat", "giraffe"],
+ "pig": ["cow", "sheep", "hippo"],
+ "koala": ["panda", "bear", "monkey"],
+ "squirrel": ["mouse", "rabbit", "hedgehog"],
+ "hedgehog": ["mouse", "squirrel", "turtle"],
+ "bat": ["owl", "bird", "mouse"],
+ "rhino": ["hippo", "elephant", "cow"],
+ "hippo": ["rhino", "elephant", "pig"],
+ "gorilla": ["monkey", "bear"],
+ "unicorn": ["horse", "star", "spark"],
+ "chicken": ["chick", "duck", "bird", "peacock"],
+ "chick": ["chicken", "duck", "bird"],
+ "duck": ["swan", "chicken", "chick", "fish"],
+ "swan": ["duck", "dove", "flamingo"],
+ "eagle": ["owl", "bird", "crow", "lion"],
+ "owl": ["eagle", "bat", "crow", "bird"],
+ "parrot": ["bird", "peacock", "nightingale"],
+ "peacock": ["parrot", "flamingo", "chicken"],
+ "penguin": ["bird", "seal", "whale"],
+ "dove": ["bird", "swan", "nightingale", "seagull"],
+ "flamingo": ["stork", "swan", "peacock"],
+ "stork": ["flamingo", "swan", "bird"],
+ "crow": ["owl", "eagle", "bird"],
+ "hoopoe": ["bird", "nightingale", "parrot"],
+ "nightingale": ["bird", "hoopoe", "music"],
+ "phoenix": ["fire", "eagle", "bird", "spark"],
+ "seagull": ["bird", "dove", "fish", "waves"],
+ "fish": ["whale", "dolphin", "shark", "waves"],
+ "dolphin": ["whale", "fish", "shark", "waves"],
+ "whale": ["dolphin", "shark", "fish", "waves"],
+ "shark": ["fish", "whale", "dolphin"],
+ "octopus": ["crab", "jellyfish", "starfish", "fish"],
+ "crab": ["octopus", "starfish", "scorpion"],
+ "starfish": ["jellyfish", "crab", "star"],
+ "jellyfish": ["octopus", "starfish", "fish"],
+ "snake": ["lizard", "crocodile", "frog"],
+ "frog": ["lizard", "turtle", "snake"],
+ "lizard": ["snake", "crocodile", "frog", "turtle"],
+ "crocodile": ["lizard", "snake", "turtle"],
+ "butterfly": ["bee", "ladybug", "dragonfly", "spark"],
+ "bee": ["butterfly", "ant", "ladybug"],
+ "ant": ["bee", "spider", "ladybug"],
+ "spider": ["scorpion", "ant", "fly"],
+ "ladybug": ["butterfly", "bee", "ant"],
+ "snail": ["turtle", "caterpillar"],
+ "scorpion": ["spider", "crab", "snake"],
+ "fly": ["bee", "dragonfly", "ant"],
+ "grasshopper": ["ant", "fly", "frog"],
+ "dragonfly": ["butterfly", "fly", "bee"],
+ "caterpillar": ["butterfly", "snail", "ant"],
+ "ostrich": ["bird", "chicken", "camel"],
+ "kangaroo": ["koala", "rabbit", "mouse"],
+ "seal": ["penguin", "dolphin", "whale"],
+ "raccoon": ["fox", "bear", "cat"],
+ "dragon": ["fire", "lion", "snake", "crocodile"],
+ "lion": ["tiger", "leopard", "cat"],
+ "wolf": ["dog", "fox"],
+ "fox": ["wolf", "dog", "raccoon"],
+ "sheep": ["goat", "cow"],
+ "cow": ["sheep", "goat", "pig"],
+ "turtle": ["snail", "frog"]
+}
+
+
+SUFFIXES = {"ها", "های", "هایی", "ی", "یی", "ش", "ت", "م", "مان", "تان", "شان", "ان", "ات", "ین",
+            "ه", "هایش", "هایت", "هایم", "هایمان", "هایتان", "هایشان", "ای", "تر", "ترین", "را",
+            "مان", "اش", "ام", "هات", "هام", "هاش", "هامون", "هاتون", "هاشون", "مون", "تون", "شون",
+            "یم", "ید", "ست", "ئی"}
+
+
+# neutral, positive icons for sentences that match no keyword
+FILLER = ("spark", "compass", "stairs", "key", "bulb", "flag", "target", "anchor", "sprout", "star",
+          "rocket", "medal", "shield", "mountain", "diamond", "crown", "lightning", "fire", "trophy", "infinity")
+
+
+def _tokens(text):
+    return re.findall(r"[\u0600-\u06FF\w]+", norm(text).lower())
+
+
+def _score(text, terms_by_icon):
+    toks = _tokens(text)
+    joined = " " + " ".join(toks) + " "
+    out = {}
+    for kind, terms in terms_by_icon.items():
+        s = 0.0
+        for term in terms:
+            if " " in term:
+                if f" {term} " in joined:
+                    s += 2.5
+                continue
+            bonus = 0.6 / _FREQ.get(term, 1)       # rarer (more specific) keywords weigh more
+            for tk in toks:
+                if tk == term:
+                    s += 1.5 + bonus
+                    break
+                if len(term) > 3 and tk.startswith(term) and tk[len(term):] in SUFFIXES:
+                    s += 1.2 + bonus
+                    break
+        if s:
+            out[kind] = s
+    return out
+
+
+_NORM_KW = {k: [norm(t) for t in v] for k, v in KEYWORDS.items()}
+_FREQ = {}
+for _terms in _NORM_KW.values():
+    for _t in set(_terms):
+        _FREQ[_t] = _FREQ.get(_t, 0) + 1
+
+
+def rank_icons(text, context=""):
+    """Return [(kind, score)] best first, from sentence (x1) and its scene context (x0.3)."""
+    scores = dict(_score(text, _NORM_KW))
+    if context:
+        for k, v in _score(context, _NORM_KW).items():
+            scores[k] = scores.get(k, 0) + 0.3 * v
+    for kind in list(scores):                       # an animal named in the text is the subject of the picture
+        if kind in ANIMAL_KINDS:
+            scores[kind] *= 1.5
+    for kind, sc in list(scores.items()):          # semantic neighbours as fall-backs
+        for i, alt in enumerate(RELATED.get(kind, ())):
+            scores[alt] = max(scores.get(alt, 0), sc * (0.7 - 0.05 * i))
+    return sorted(scores.items(), key=lambda kv: (-kv[1], kv[0]))
+
+
+# animal icons only appear when the text is about animals (never as random filler)
+ANIMAL_KINDS = frozenset(["ant", "bat", "bear", "bee", "bird", "butterfly", "camel", "cat", "caterpillar", "chick", "chicken", "cow", "crab", "crocodile", "crow", "deer", "dog", "dolphin", "donkey", "dove", "dragon", "dragonfly", "duck", "eagle", "elephant", "fish", "flamingo", "fly", "fox", "frog", "giraffe", "goat", "gorilla", "grasshopper", "hedgehog", "hippo", "hoopoe", "horse", "jellyfish", "kangaroo", "koala", "ladybug", "leopard", "lion", "lizard", "monkey", "mouse", "nightingale", "octopus", "ostrich", "owl", "panda", "parrot", "peacock", "penguin", "phoenix", "pig", "rabbit", "raccoon", "rhino", "scorpion", "seagull", "seal", "shark", "sheep", "snail", "snake", "spider", "squirrel", "starfish", "stork", "swan", "tiger", "turtle", "unicorn", "whale", "wolf"])
+
+
+def icon_kind(text):
+    ranked = rank_icons(text)
+    if ranked:
+        return ranked[0][0]
+    plain = sorted(k for k in ICONS if k not in ANIMAL_KINDS)
+    return plain[int(hashlib.sha256(norm(text).encode()).hexdigest()[:8], 16) % len(plain)]
+
+
+def assign_unique_icon_kinds(items, reserved=(), recent=None):
+    """One icon per item. Never repeats inside a video (until all icons are used);
+    prefers icons not used in the last videos (`recent` = {kind: count})."""
+    recent = recent or {}
+    used, result = set(reserved), []
+    for item in items:
+        text, context = (item[0], item[1]) if isinstance(item, (tuple, list)) else (item, "")
+        ranked = [(k, s - 0.45 * recent.get(k, 0)) for k, s in rank_icons(text, context)]
+        ranked.sort(key=lambda kv: -kv[1])
+        pick = next((k for k, _ in ranked if k not in used), None)
+        if pick is None:                           # no meaning-based candidate left: stable filler
+            if len(used) >= len(ICONS):
+                used.clear()
+            pool = ([k for k in FILLER if k in ICONS and k not in used]
+                    or [k for k in sorted(ICONS) if k not in used and k not in ANIMAL_KINDS]
+                    or [k for k in sorted(ICONS) if k not in used] or sorted(ICONS))
+            pool.sort(key=lambda k: (recent.get(k, 0),
+                                     hashlib.sha256((norm(text) + k).encode()).hexdigest()))
+            pick = pool[0]
+        result.append(pick)
+        used.add(pick)
+    return result
+
+
+
+
+# ------------------------------------------------------------------ stage runtime (CSS + JS, deterministic seek)
+STAGE_CSS = """
+html,body{margin:0;width:__W__px;height:__H__px;overflow:hidden;background:#000}
+body{font-family:__FONT__;__RENDER__color:#fff;position:relative;direction:rtl}
+.bgglow{position:absolute;inset:0;background:radial-gradient(900px 700px at 50% 62%,rgba(255,255,255,.055),rgba(0,0,0,0) 70%)}
+.el{position:absolute;left:0;top:0;width:0;height:0;visibility:hidden}
+.c,.cb,.ct{position:absolute;left:0;display:flex;align-items:center;justify-content:center;white-space:nowrap}
+.c{top:0;transform:translate(-50%,-50%)}.cb{top:0;transform:translate(-50%,-100%)}.ct{top:0;transform:translate(-50%,0)}
+.pill{background:#fff;color:#0b0b0b;font-weight:800;border-radius:999px;padding:14px 46px;font-size:52px;line-height:1.4;
+ box-shadow:0 0 44px rgba(255,255,255,.16)}
+.pill.sm{font-size:38px;padding:9px 32px}.pill.xs{font-size:30px;padding:6px 24px}
+.pill.ol{background:#000;color:#fff;border:3px solid #fff;box-shadow:none}
+.tag{border:2.5px solid rgba(255,255,255,.9);border-radius:16px;padding:6px 22px;font-size:34px;font-weight:700;background:#000;line-height:1.4}
+.txt{font-weight:700;font-size:44px;line-height:1.45;text-align:center}
+.dim{opacity:.38}
+.big{font-weight:900;font-size:176px;line-height:1.1;letter-spacing:-2px;text-shadow:0 0 50px rgba(255,255,255,.25)}
+.val{font-weight:900;font-size:76px;line-height:1.2;text-shadow:0 0 34px rgba(255,255,255,.22)}
+.box{border:3.5px solid #fff;border-radius:30px;background:rgba(255,255,255,.035);box-sizing:border-box}
+.quote{font-weight:800;font-size:66px;line-height:1.55;text-align:center;white-space:normal;width:800px}
+.badge{border:4px solid #fff;border-radius:50%;display:flex;align-items:center;justify-content:center;box-sizing:border-box;
+ background:radial-gradient(circle,rgba(255,255,255,.12),rgba(255,255,255,.02) 70%);box-shadow:0 0 60px rgba(255,255,255,.14)}
+.badge.sq{border-radius:34px}
+.ico{fill:none;stroke:#fff;stroke-width:5;stroke-linecap:round;stroke-linejoin:round;overflow:visible}
+.ico .f{fill:rgba(255,255,255,.12)}.ico .d{stroke:rgba(255,255,255,.72);stroke-width:3.2}.ico .s{fill:#fff;stroke:none}
+svg.full{position:absolute;left:0;top:0;width:__W__px;height:__H__px;overflow:visible}
+.st{fill:none;stroke:#fff;stroke-width:4;stroke-linecap:round;stroke-linejoin:round}
+.dr{stroke-dasharray:1;stroke-dashoffset:1}
+.dot{fill:none;stroke:rgba(255,255,255,.75);stroke-width:4;stroke-linecap:round;stroke-dasharray:1 15}
+.ground{position:absolute;left:60px;width:960px;top:__G__px;height:0;border-top:3px dashed rgba(255,255,255,.55)}
+#wolf{position:absolute;left:0;top:__G__px;width:0;height:0}
+#wolf .glow{position:absolute;left:-250px;top:-330px;width:500px;height:400px;
+ background:radial-gradient(ellipse at 50% 55%,rgba(255,255,255,.17),rgba(255,255,255,0) 68%)}
+#wolf .m{position:absolute;left:0;top:0;width:0;height:0}
+#wolf img{position:absolute;left:0;bottom:-6px;transform:translateX(-50%);visibility:hidden}
+.sub{position:absolute;left:90px;right:90px;top:__SUBY__px;text-align:center;font-size:44px;font-weight:700;line-height:1.5;
+ text-shadow:0 2px 14px #000,0 0 6px #000}
+"""
+
+STAGE_JS = """
+const E=p=>1-Math.pow(1-p,3), B=p=>{const c1=1.70158,c3=c1+1;return 1+c3*Math.pow(p-1,3)+c1*Math.pow(p-1,2)};
+const CL=(p)=>Math.max(0,Math.min(1,p));
+const FAD='۰۱۲۳۴۵۶۷۸۹';
+const fa=s=>String(s).replace(/\\d/g,d=>FAD[+d]);
+const els=[...document.querySelectorAll('.el')];
+const wolfEl=document.getElementById('wolf'), wm=wolfEl.querySelector('.m');
+const poses=[...wolfEl.querySelectorAll('img')];
+const subs=[...document.querySelectorAll('.sub')];
+const DUR=__DUR__, EXIT=DUR-__EXIT__, GLIDE=.38;
+const WOLF=__WOLF__;   // {x0,x1,pop0}
+function fmt(v,e){let n=e.dataset.dec?(+v).toFixed(+e.dataset.dec):Math.round(v);
+  let s=String(n); if(e.dataset.grp==='1'){s=(+n).toLocaleString('en-US',{minimumFractionDigits:+(e.dataset.dec||0),maximumFractionDigits:+(e.dataset.dec||0)}).replace(/,/g,'٬');}
+  return (e.dataset.pre||'')+fa(s)+(e.dataset.suf||'');}
+function seek(t){
+  let sig='';
+  for(const e of els){
+    const t0=+e.dataset.t,d=+e.dataset.d||.45,a=e.dataset.a||'pop';
+    const p=CL((t-t0)/d);
+    let op=0,tf='';
+    if(t>=t0){
+      op=1;
+      if(a==='fade') op=E(p);
+      else if(a==='pop'){tf='scale('+(.55+.45*B(p)).toFixed(4)+')';op=Math.min(1,p*4);}
+      else if(a==='rise'){tf='translateY('+((1-E(p))*54).toFixed(2)+'px)';op=E(p);}
+      else if(a==='drop'){tf='translateY('+(-(1-E(p))*54).toFixed(2)+'px)';op=E(p);}
+      else if(a==='slide'){tf='translateX('+((1-E(p))*(+e.dataset.dx||140)).toFixed(2)+'px)';op=E(p);}
+      else if(a==='grow'){tf='scaleY('+Math.max(.001,E(p)).toFixed(4)+')';op=Math.min(1,p*6);}
+      else if(a==='draw'){e.querySelectorAll('.dr').forEach(x=>{const dt=+x.dataset.dt||0,dd=+x.dataset.dd||d;
+          x.style.strokeDashoffset=(1-E(CL((t-t0-dt)/dd))).toFixed(4);
+          if(x.dataset.fill){x.style.fillOpacity=E(CL((t-t0-dt-dd*.6)/(dd*.5))).toFixed(3);} });}
+      else if(a==='move'){const k=JSON.parse(e.dataset.k);let i=0;while(i<k.length-2&&t>k[i+1][0])i++;
+          const A=k[i],Bk=k[i+1],q=CL((t-A[0])/Math.max(1e-6,Bk[0]-A[0]));
+          const x=A[1]+(Bk[1]-A[1])*q,y=A[2]+(Bk[2]-A[2])*q,r=A[3]+(Bk[3]-A[3])*q;
+          tf='translate('+x.toFixed(2)+'px,'+y.toFixed(2)+'px) rotate('+r.toFixed(2)+'deg)';op=Math.min(1,(t-t0)/.2);}
+      if(e.dataset.x&&t>+e.dataset.x){op*=CL(1-(t-+e.dataset.x)/.16);}
+      if(e.dataset.cnt){const c=e.querySelector('.cnt');if(c){const q=E(CL((t-t0-.05)/(+e.dataset.cnt)));
+          const txt=fmt(+c.dataset.from+(+c.dataset.to-+c.dataset.from)*q,c);if(c.textContent!==txt)c.textContent=txt;}}
+      if(t>EXIT)op*=CL(1-(t-EXIT)/__EXIT__);
     }
-    deg = angles.get(pdir, 270)
-    return f"""
-    <div class="dir-arrow" style="transform: rotate({deg}deg);">
-      <svg width="56" height="56" viewBox="0 0 24 24" fill="none">
-        <path d="M5 12H18M18 12L12.5 6.5M18 12L12.5 17.5"
-              stroke="{accent}" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"/>
-      </svg>
-    </div>"""
+    e.style.visibility=op>0.002?'visible':'hidden';e.style.opacity=op.toFixed(3);e.style.transform=tf;
+    sig+=op.toFixed(3)+tf+'|'+(e.dataset.cnt?e.textContent:'');
+  }
+  // wolf: glide to its spot, breathe (12 fps), pop on every new pose
+  const gp=E(CL(t/GLIDE)),x=WOLF.x0+(WOLF.x1-WOLF.x0)*gp,q=Math.floor(t*12)/12;
+  const bob=Math.sin(q*2*Math.PI/2.4),sway=Math.sin(q*2*Math.PI/3.3);
+  wolfEl.style.left=x.toFixed(1)+'px';
+  wm.style.transform='rotate('+(0.7*sway).toFixed(2)+'deg) scale('+(1-.006*bob).toFixed(4)+','+(1+.012*bob).toFixed(4)+')';
+  let wsig='';
+  poses.forEach(im=>{const a=+im.dataset.t,b=+im.dataset.e,on=t>=a&&t<b;
+    if(on){let s=1,r=0;const pp=CL((t-a)/.34);if(a>0||WOLF.pop0){s=.9+.1*B(pp);r=(1-E(pp))*(im.dataset.flip==='1'?-4:4);}
+      im.style.visibility='visible';im.style.transform='translateX(-50%) '+(im.dataset.flip==='1'?'scaleX(-1) ':'')+'scale('+s.toFixed(4)+') rotate('+r.toFixed(2)+'deg)';
+      im.style.transformOrigin='50% 100%';wsig+=im.dataset.t+s.toFixed(3);}
+    else im.style.visibility='hidden';});
+  subs.forEach(s=>{const a=+s.dataset.t,b=+s.dataset.e;const on=t>=a&&t<b&&t<EXIT;s.style.visibility=on?'visible':'hidden';sig+=on?'1':'0';});
+  return sig+'#'+wolfEl.style.left+wm.style.transform+wsig;
+}
+function fitAll(){document.querySelectorAll('.fit').forEach(e=>{const m=+e.dataset.maxw;let fs=parseFloat(getComputedStyle(e).fontSize),n=0;
+  while(e.scrollWidth>m&&fs>18&&n++<60){fs*=.95;e.style.fontSize=fs+'px';}});}
+fitAll();
+seek(0);
+"""
 
 
-def wolf_svg(wolf="happy", pdir="up", pal=None):
-    if wolf == "none":
-        return ""
-    pal = pal or ACCENT_CYCLE[0]
-    accent = pal["accent"]
-    suit = (wolf == "suit")
-    shirt_color = "#1E293B" if suit else "#F8FAFC"
-    shirt_stroke = accent if suit else "#0F172A"
+# ------------------------------------------------------------------ wolf poses
+# 16 stickers (assets/wolf/wolf_01..16.png, in the order of the sheet) -> pose names the director can use.
+POSE_ORDER = ["wave", "thumbs", "present", "think", "celebrate", "watch", "panic", "secret",
+              "laugh", "idea", "smug", "shock", "coffee", "tip", "skeptic", "love"]
+POSE_ALIAS = {"hello": "wave", "greet": "wave", "ok": "thumbs", "approve": "thumbs", "point": "present",
+              "explain": "present", "bulb": "think", "joy": "celebrate", "win": "celebrate", "time": "watch",
+              "clock": "watch", "fear": "panic", "worry": "panic", "shh": "secret", "whisper": "secret",
+              "haha": "laugh", "confident": "smug", "wow": "shock", "surprise": "shock", "relax": "coffee",
+              "advice": "tip", "doubt": "skeptic", "heart": "love", "thanks": "love"}
+LAYOUT_POSE = {"hook": "wave", "outro": "love", "compare": "present", "checklist": "smug", "bigstat": "shock",
+               "graph": "present", "steps": "tip", "bars": "present", "quote": "idea", "crowd": "skeptic",
+               "timeline": "watch", "loop": "think", "icon": "tip"}
+LAYOUT_WOLF_X = {"hook": 540, "outro": 540, "compare": 540, "checklist": 190, "bigstat": 190, "graph": 150,
+                 "steps": 150, "bars": 150, "quote": 880, "crowd": 540, "timeline": 190, "loop": 150, "icon": 880}
 
-    eyes_svg = """
-      <circle cx="95" cy="67" r="5" fill="#0F172A"/>
-      <circle cx="96.5" cy="65.5" r="1.8" fill="#FFFFFF"/>
-      <circle cx="117" cy="67" r="5" fill="#0F172A"/>
-      <circle cx="118.5" cy="65.5" r="1.8" fill="#FFFFFF"/>
+
+def find_wolf_files():
+    """{pose name: Path}. Tolerant lookup: assets/wolf, wolf, mascot, assets ... any wolf_*.png (numbered)."""
+    here = Path(__file__).resolve().parent
+    found = {}
+    for folder in (here / "assets" / "wolf", here / "wolf", here / "mascot", here / "assets", here / "poses", here):
+        if not folder.is_dir():
+            continue
+        files = []
+        for p in folder.iterdir():
+            m = re.search(r"wolf\D*(\d+)", p.name.lower())
+            if p.suffix.lower() == ".png" and m:
+                files.append((int(m.group(1)), p))
+        files.sort()
+        for n, p in files:
+            if 1 <= n <= len(POSE_ORDER):
+                found.setdefault(POSE_ORDER[n - 1], p)
+        if len(found) >= 4:
+            break
+    return found
+
+
+def pose_name(name, layout):
+    name = (name or "").strip().lower()
+    name = POSE_ALIAS.get(name, name)
+    return name if name in POSE_ORDER else LAYOUT_POSE.get(layout, "tip")
+
+
+# ------------------------------------------------------------------ small html helpers
+def esc(s):
+    return html.escape(fix_persian(strip_marks(str(s or ""))), quote=False)
+
+
+def clip(s, n):
+    s = " ".join(str(s or "").split())
+    return s if len(s) <= n else s[:n].rstrip() + "…"
+
+
+def pill(text, cls=""):
+    return f"<div class='pill {cls} fit' data-maxw='900'>{esc(text)}</div>"
+
+
+def tag(text):
+    return f"<div class='tag'>{esc(text)}</div>"
+
+
+def wicon(kind, size=120):
+    body = ICONS.get(kind) or ICONS["spark"]
+    return f"<svg class='ico' width='{size}' height='{size}' viewBox='0 0 120 120'>{body}</svg>"
+
+
+def badge(kind, size=220, sq=False):
+    return (f"<div class='badge{' sq' if sq else ''}' style='width:{size}px;height:{size}px'>"
+            f"{wicon(kind, int(size * 0.56))}</div>")
+
+
+def mark_svg(kind, size=54):
+    if kind == "check":
+        body = "<path d='M16 62 L44 90 L98 30' />"
+    else:
+        body = "<path d='M26 26 L94 94 M94 26 L26 94' />"
+    return (f"<svg width='{size}' height='{size}' viewBox='0 0 120 120' style='fill:none;stroke:#fff;stroke-width:13;"
+            f"stroke-linecap:round;stroke-linejoin:round'>{body}</svg>")
+
+
+_NUM_RE = re.compile(r"^([^\d۰-۹]*?)([\d۰-۹][\d۰-۹٬,]*(?:[.٫][\d۰-۹]+)?)(.*)$")
+_TO_EN = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩٬٫", "01234567890123456789,.")
+
+
+def value_html(text, css="val", fit=True):
+    """Numbers count up from 0 (data-cnt on the wrapper), everything else is static text.
+    The number (with its sign) is an LTR island, so "+762,458" keeps the plus on the left of the digits."""
+    text = fix_persian(strip_marks(str(text or "")))
+    m = _NUM_RE.match(text)
+    cls = f"{css} fit" if fit else css
+    if m and len(m.group(2).replace(",", "").replace("٬", "")) <= 13:
+        raw = m.group(2).translate(_TO_EN)
+        dec = len(raw.split(".")[1]) if "." in raw else 0
+        grp = 1 if ("," in raw or float(raw.replace(",", "")) >= 10000) else 0
+        val = float(raw.replace(",", ""))
+        pre, suf = m.group(1), m.group(3).strip()
+        word_pre = pre.strip() if re.search(r"\w", pre) else ""
+        sign = "" if word_pre else pre.strip()
+        attrs = (f"data-from='0' data-to='{val}' data-dec='{dec}' data-grp='{grp}' "
+                 f"data-pre='{html.escape(sign, quote=True)}' data-suf=''")
+        inner = (f"{html.escape(word_pre) + ' ' if word_pre else ''}"
+                 f"<span class='cnt' dir='ltr' style='unicode-bidi:isolate' {attrs}>{html.escape(sign + text)}</span>"
+                 f"{' ' + html.escape(suf) if suf else ''}")
+        return f"<div class='{cls}' data-maxw='900'><span>{inner}</span></div>", True
+    return f"<div class='{cls}' data-maxw='900'>{esc(text)}</div>", False
+
+
+def wrap_words(text, max_chars):
+    lines, cur = [], ""
+    for w in str(text).split():
+        if cur and len(cur) + 1 + len(w) > max_chars:
+            lines.append(cur)
+            cur = w
+        else:
+            cur = (cur + " " + w).strip()
+    if cur:
+        lines.append(cur)
+    return lines
+
+
+def bez(p0, p1, p2, p3, t):
+    u = 1 - t
+    return tuple(u ** 3 * a + 3 * u * u * t * b + 3 * u * t * t * c + t ** 3 * d
+                 for a, b, c, d in zip(p0, p1, p2, p3))
+
+
+class Stage:
+    """Collects the animated elements of one scene. Times are seconds from the scene start."""
+
+    def __init__(self, beats, dur):
+        self.beats, self.dur = beats or [0.0], dur
+        self.items, self.sfx = [], []
+
+    def t(self, beat, delay=0.0):
+        b = self.beats[min(max(int(beat), 0), len(self.beats) - 1)]
+        return round(b + delay, 3)
+
+    def add(self, inner, x, y, beat=0, delay=0.0, a="pop", d=0.45, anchor="c", sfx="pop", end=None, extra=""):
+        t0 = self.t(beat, delay)
+        cls = {"c": "c", "b": "cb", "t": "ct"}[anchor]
+        endattr = f" data-x='{end}'" if end is not None else ""
+        self.items.append(f"<div class='el' data-t='{t0}' data-d='{d}' data-a='{a}'{endattr} {extra} "
+                          f"style='left:{x}px;top:{y}px'><div class='{cls}'>{inner}</div></div>")
+        if sfx:
+            self.sfx.append((t0, sfx))
+        return t0
+
+    def svg(self, inner, beat=0, delay=0.0, a="draw", d=1.0, sfx=None, extra=""):
+        t0 = self.t(beat, delay)
+        self.items.append(f"<div class='el' data-t='{t0}' data-d='{d}' data-a='{a}' {extra}>"
+                          f"<svg class='full' viewBox='0 0 {W} {H}'>{inner}</svg></div>")
+        if sfx:
+            self.sfx.append((t0, sfx))
+        return t0
+
+    def title(self, text):
+        if text:
+            self.add(pill(text), 540, 330, 0, 0.04, "pop", 0.5)
+
+
+def path_el(d, dt=0.0, dd=0.8, cls="st", fill=False):
+    return (f"<path class='{cls} dr' pathLength='1' d='{d}' data-dt='{dt:.3f}' data-dd='{dd:.3f}'"
+            f"{' data-fill=1' if fill else ''}/>")
+
+
+def beat_of(i, n_items, n_beats):
+    """Item i of n appears on this beat (spread evenly when there are fewer sentences than items)."""
+    if n_beats >= n_items:
+        return i
+    return min(int(i * n_beats / max(n_items, 1)), n_beats - 1)
+
+
+# ------------------------------------------------------------------ layouts
+# Every layout: L_xxx(S, d, ctx) draws into the Stage and returns nothing. d = scene data (already normalized).
+def L_hook(S, d, ctx):
+    S.add(f"<div class='pill ol xs'>{esc(BRAND_NAME)}</div>", 540, 236, 0, 0.0, "fade", 0.5, sfx=None)
+    text = d.get("text", "")
+    lines = wrap_words(fix_persian(strip_marks(text)), 15)[:4] or [""]
+    hl = fix_persian(strip_marks(d.get("hl", "")))
+    if not hl:
+        words = [w for w in re.split(r"\s+", " ".join(lines)) if len(re.sub(r"[^\w]", "", w)) >= 4]
+        hl = max(words, key=len) if words else ""
+    fs = 118 if max(len(l) for l in lines) <= 12 else 104
+    y0 = 760 - (len(lines) - 1) * 96
+    for i, line in enumerate(lines):
+        parts = []
+        for w in line.split():
+            if hl and re.sub(r"[^\w]", "", w) == re.sub(r"[^\w]", "", hl):
+                parts.append(f"<span style='background:#fff;color:#000;border-radius:22px;padding:0 24px'>{html.escape(w)}</span>")
+            else:
+                parts.append(html.escape(w))
+        S.add(f"<div style='font-weight:900;font-size:{fs}px;line-height:1.35;text-align:center'>{' '.join(parts)}</div>",
+              540, y0 + i * (fs + 36), 0, 0.12 + 0.2 * i, "rise", 0.55, sfx="pop" if i == 0 else None)
+    S.add(f"<div class='pill ol sm'>{esc(TEASER)} &#8595;</div>", 540, 1100, len(S.beats) - 1 if len(S.beats) > 1 else 0,
+          1.0 if len(S.beats) == 1 else 0.2, "pop", 0.45)
+
+
+def L_outro(S, d, ctx):
+    S.add(f"<div class='pill ol xs'>{esc(BRAND_NAME)}</div>", 540, 236, 0, 0.0, "fade", 0.5, sfx=None)
+    S.add(f"<div class='quote' style='font-size:84px;width:880px;line-height:1.5'>{esc(d.get('text') or SLOGAN)}</div>",
+          540, 640, 0, 0.1, "rise", 0.6, sfx="pop")
+    for i, (kind, label) in enumerate(CTA_ITEMS):
+        S.add(f"<div class='pill ol' style='gap:20px;font-size:48px'>{wicon(kind, 58)}<span>{esc(label)}</span></div>",
+              540, 860 + i * 125, 0, 0.9 + 0.35 * i, "pop", 0.45, sfx="pop")
+
+
+def L_compare(S, d, ctx):
+    S.title(d["title"])
+    items = d["items"][:3]
+    n = len(items)
+    xs = {1: [540], 2: [320, 760], 3: [190, 540, 890]}[n]
+    for i, it in enumerate(items):
+        b, x = beat_of(i, n, len(S.beats)), xs[i]
+        S.add(pill(it["label"], "sm"), x, 640, b, 0.0, "pop", 0.45)
+        S.add(badge(it["icon"], 230), x, 840, b, 0.14, "pop", 0.5)
+        if it.get("value"):
+            vh, counts = value_html(it["value"], "val")
+            S.add(vh, x, 1040, b, 0.36, "rise", 0.55, sfx="pop", extra="data-cnt='1.0'" if counts else "")
+    dots = "".join(f"<path class='dot' d='M540 1196 L{x} 972'/>" for x in xs)
+    S.svg(dots, 0, 0.5, "fade", 0.8)
+
+
+def L_checklist(S, d, ctx):
+    S.title(d["title"])
+    rows = d["rows"][:5]
+    n = len(rows)
+    h = 120 * n + 80
+    top = 560
+    S.add(f"<div class='box' style='width:820px;height:{h}px'></div>", 560, top + h // 2, 0, 0.1, "fade", 0.5, sfx=None)
+    if d.get("heading"):
+        S.add(pill(d["heading"], "xs ol"), 560, top, 0, 0.2, "pop", 0.4)
+    for i, r in enumerate(rows):
+        b = beat_of(i, n, len(S.beats))
+        y = top + 100 + i * 120
+        dim = " dim" if r.get("mark") == "none" else ""
+        S.add(f"<div class='txt{dim}' style='width:560px;text-align:right;font-size:46px'>{esc(r['text'])}</div>", 640, y, b, 0.0, "rise", 0.4, sfx=None)
+        mk = r.get("mark", "check")
+        inner = (f"<div class='badge' style='width:70px;height:70px;border-width:3.5px'>"
+                 f"{mark_svg(mk, 38) if mk in ('check', 'cross') else ''}</div>")
+        S.add(inner, 250, y, b, 0.3, "pop", 0.4, sfx="ding" if mk == "check" else "pop")
+
+
+def L_bigstat(S, d, ctx):
+    S.title(d["title"])
+    if d.get("icon"):
+        S.add(badge(d["icon"], 200), 540, 640, 0, 0.1, "pop", 0.5)
+    vh, counts = value_html(d["value"], "big")
+    y = 860 if d.get("icon") else 800
+    S.add(vh, 540, y, 0, 0.3, "pop", 0.6, sfx="ding", extra="data-cnt='1.4'" if counts else "")
+    S.svg(path_el(f"M250 {y + 120} H830", 0.0, 0.7), 0, 0.9, "draw", 1.0)
+    if d.get("caption"):
+        S.add(pill(d["caption"], "ol sm"), 540, y + 210, 1 if len(S.beats) > 1 else 0, 0.1 if len(S.beats) > 1 else 1.2,
+              "rise", 0.5)
+
+
+def _curve(kind):
+    return {"up": ((200, 1120), (560, 1100), (780, 930), (940, 600)),
+            "flat": ((200, 1050), (420, 1030), (640, 1075), (940, 1040)),
+            "down": ((200, 640), (480, 660), (720, 1000), (940, 1110)),
+            "wave": ((200, 1010), (440, 560), (660, 1240), (940, 700))}[kind]
+
+
+def L_graph(S, d, ctx):
+    S.title(d["title"])
+    kind = d.get("curve", "up")
+    ctrl = _curve(kind)
+    S.svg(path_el("M200 560 V1130 H960", 0.0, 0.7), 0, 0.1, "draw", 0.8)
+    if d.get("y_label"):
+        S.add(f"<div class='txt' style='font-size:34px;opacity:.8'>{esc(d['y_label'])}</div>", 200, 520, 0, 0.5, "fade", 0.4, sfx=None)
+    if d.get("x_label"):
+        S.add(f"<div class='txt' style='font-size:34px;opacity:.8'>{esc(d['x_label'])}</div>", 840, 1180, 0, 0.5, "fade", 0.4, sfx=None)
+    t_start = S.t(0, 0.6)
+    t_end = max(S.dur - 1.3, t_start + 1.6)
+    dd = t_end - t_start
+    dpath = "M{:.0f} {:.0f} C{:.0f} {:.0f} {:.0f} {:.0f} {:.0f} {:.0f}".format(*ctrl[0], *ctrl[1], *ctrl[2], *ctrl[3])
+    S.svg(path_el(dpath, 0.0, dd, "st"), 0, 0.6, "draw", dd + 0.1)
+    # the marker rides the pen tip: same ease-out curve as the stroke
+    keys = []
+    for i in range(41):
+        u = i / 40
+        prog = 1 - (1 - u) ** 3
+        p = bez(*ctrl, prog)
+        p2, p1 = bez(*ctrl, min(prog + 0.01, 1)), bez(*ctrl, max(prog - 0.01, 0))
+        ang = math.degrees(math.atan2(p2[0] - p1[0], -(p2[1] - p1[1])))
+        keys.append([round(t_start + dd * u, 3), round(p[0], 1), round(p[1], 1), round(ang, 1)])
+    rocket = kind in ("up", "wave")
+    marker = (wicon("rocket", 120) if rocket
+              else "<div style='width:34px;height:34px;border-radius:50%;background:#fff;box-shadow:0 0 30px #fff'></div>")
+    S.items.append(f"<div class='el' data-t='{t_start}' data-d='0.3' data-a='move' data-k='{json.dumps(keys)}'>"
+                   f"<div class='c'>{marker}</div></div>")
+    S.sfx.append((t_start, "whoosh"))
+    if d.get("end_text"):
+        ex, ey = ctrl[3]
+        vh, counts = value_html(d["end_text"], "val")
+        S.add(vh, min(ex - 30, 840), max(ey - 130, 500), 0, max(t_end - S.beats[0] - 0.3, 0.2), "pop", 0.5, sfx="ding",
+              extra="data-cnt='1.0'" if counts else "")
+    tags = d.get("tags", [])[:3]
+    for i, tg in enumerate(tags):
+        u = (i + 1) / (len(tags) + 1)
+        px, py = bez(*ctrl, u)
+        S.add(tag(tg), min(max(px + 10, 260), 820), py + (80 if kind != "down" else -80),
+              beat_of(i + 1, len(tags) + 1, len(S.beats)), 0.1, "pop", 0.4)
+
+
+def L_steps(S, d, ctx):
+    S.title(d["title"])
+    items = d["steps"][:5]
+    n = len(items)
+    sw = 800 // n
+    x0 = 140
+    base = 1150
+    hstep = 460 // n
+    for i, text in enumerate(items):
+        b = beat_of(i, n, len(S.beats))
+        h = hstep * (i + 1) + 80
+        x = x0 + i * sw + sw // 2
+        S.add(f"<div class='box' style='width:{sw - 10}px;height:{h}px;border-radius:22px 22px 0 0;display:flex;align-items:flex-end;"
+              f"justify-content:center;font-size:84px;font-weight:900;color:rgba(255,255,255,.35)'>{fix_persian(str(i + 1))}</div>",
+              x, base, b, 0.0, "grow", 0.5, anchor="b", sfx="pop")
+        S.add(pill(text, "xs"), x, base - h - 46, b, 0.25, "rise", 0.4, sfx=None)
+    fx = x0 + (n - 1) * sw + sw // 2
+    S.add(wicon("flag", 110), fx, base - (hstep * n + 80) - 150, len(S.beats) - 1, 0.5, "pop", 0.5, sfx="ding")
+
+
+def L_bars(S, d, ctx):
+    S.title(d["title"])
+    bars = d["bars"][:4]
+    n = len(bars)
+    vmax = max([b["value"] for b in bars] + [1e-9])
+    bw = 190 if n <= 3 else 160
+    gap = 70 if n <= 3 else 50
+    total = n * bw + (n - 1) * gap
+    base = 1090
+    for i, br in enumerate(bars):
+        b = beat_of(i, n, len(S.beats))
+        x = 540 - total // 2 + bw // 2 + i * (bw + gap)
+        h = max(70, int(480 * br["value"] / vmax)) if vmax > 0 else 70
+        fill = "background:#fff" if br.get("hot") else "background:rgba(255,255,255,.07)"
+        S.add(f"<div class='box' style='width:{bw}px;height:{h}px;border-radius:26px 26px 0 0;{fill}'></div>",
+              x, base, b, 0.0, "grow", 0.7, anchor="b", sfx="pop")
+        if br.get("text"):
+            vh, counts = value_html(br["text"], "val")
+            S.add(vh, x, base - h - 56, b, 0.5, "pop", 0.4, sfx=None, extra="data-cnt='0.8'" if counts else "")
+        S.add(pill(br["label"], "xs"), x, base + 48, b, 0.1, "rise", 0.4, sfx=None)
+    S.svg(path_el(f"M120 {base} H960", 0, 0.6), 0, 0.0, "draw", 0.7)
+
+
+def L_quote(S, d, ctx):
+    S.title(d["title"])
+    if d.get("icon"):
+        S.add(wicon(d["icon"], 150), 540, 560, 0, 0.1, "pop", 0.5)
+    lines = wrap_words(fix_persian(strip_marks(d["text"])), 20)[:4]
+    h = 90 + 108 * len(lines)
+    cy = 880
+    S.add(f"<div class='box' style='width:880px;height:{h}px'></div>", 540, cy, 0, 0.1, "fade", 0.5, sfx=None)
+    S.add(f"<div class='quote'>{'<br>'.join(html.escape(l) for l in lines)}</div>", 540, cy, 0, 0.25, "rise", 0.55, sfx="pop")
+    if d.get("sub"):
+        S.add(pill(d["sub"], "ol sm"), 540, cy + h // 2 + 80, 1 if len(S.beats) > 1 else 0,
+              0.1 if len(S.beats) > 1 else 1.0, "pop", 0.45)
+
+
+def _person(scale=1.0, hero=False):
+    s = scale
+    return (f"<svg width='{int(130 * s)}' height='{int(210 * s)}' viewBox='0 0 130 210' style='fill:rgba(255,255,255,{'.95' if hero else '.18'});"
+            f"stroke:#fff;stroke-width:5;stroke-linejoin:round'><circle cx='65' cy='34' r='28'/>"
+            f"<path d='M12 205 V120 Q12 80 50 76 H80 Q118 80 118 120 V205 Z'/></svg>")
+
+
+def L_crowd(S, d, ctx):
+    S.title(d["title"])
+    if d.get("text"):
+        lines = wrap_words(fix_persian(strip_marks(d["text"])), 22)[:3]
+        h = 80 + 90 * len(lines)
+        S.add(f"<div class='box' style='width:860px;height:{h}px'></div>", 540, 760, 0, 0.1, "fade", 0.5, sfx=None)
+        S.add(f"<div class='quote' style='font-size:58px'>{'<br>'.join(html.escape(l) for l in lines)}</div>",
+              540, 760, 0, 0.25, "rise", 0.5, sfx="pop")
+    people = d["people"][:4]
+    slots = {1: [810], 2: [260, 820], 3: [170, 350, 860], 4: [150, 330, 750, 930]}[len(people)]
+    for i, pr in enumerate(people):
+        b = beat_of(i, len(people), len(S.beats))
+        hero = bool(pr.get("hero"))
+        sc = 1.15 if hero else 0.85
+        x = slots[i]
+        S.add(_person(sc, hero), x, GROUND, b, 0.0, "pop", 0.45, anchor="b", sfx="pop")
+        if pr.get("tag"):
+            S.add(tag(pr["tag"]), x, GROUND - int(210 * sc) - 46, b, 0.3, "pop", 0.4, sfx=None)
+        if pr.get("label"):
+            S.add(f"<div class='txt' style='font-size:32px;opacity:.85'>{esc(pr['label'])}</div>", x, GROUND + 52, b, 0.2, "fade", 0.4, sfx=None)
+
+
+def L_timeline(S, d, ctx):
+    S.title(d["title"])
+    pts = d["points"][:5]
+    n = len(pts)
+    xs = [930 - i * (780 // max(n - 1, 1)) for i in range(n)] if n > 1 else [540]
+    y = 860
+    S.svg(path_el(f"M960 {y} H{xs[-1] - 40}", 0, max(S.dur * 0.6, 1.5), "st"), 0, 0.2, "draw", max(S.dur * 0.6, 1.5) + 0.2)
+    for i, p in enumerate(pts):
+        b = beat_of(i, n, len(S.beats))
+        S.add("<div class='badge' style='width:46px;height:46px;border-width:4px;background:#000'></div>", xs[i], y, b, 0.0, "pop", 0.4)
+        above = (i % 2 == 0)
+        ly = y - 100 if above else y + 100
+        S.add(pill(p["label"], "xs"), xs[i], ly, b, 0.15, "rise", 0.45, sfx=None)
+        if p.get("sub"):
+            S.add(f"<div class='txt' style='font-size:32px;opacity:.8'>{esc(p['sub'])}</div>", xs[i], ly + (-62 if above else 62), b, 0.3, "fade", 0.4, sfx=None)
+
+
+def L_loop(S, d, ctx):
+    S.title(d["title"])
+    nodes = d["nodes"][:4]
+    n = len(nodes)
+    cx, cy, R = 540, 820, 275
+    angs = [-90 + i * 360 / n for i in range(n)]
+    S.add(badge(d["icon"], 190), cx, cy, 0, 0.1, "pop", 0.5)
+    for i, text in enumerate(nodes):
+        b = beat_of(i, n, len(S.beats))
+        a = math.radians(angs[i])
+        S.add(pill(text, "xs"), round(cx + R * math.cos(a)), round(cy + R * math.sin(a)), b, 0.0, "pop", 0.45)
+        a1, a2 = math.radians(angs[i] + 24), math.radians(angs[(i + 1) % n] - 24 + (360 if n == 1 else 0) + (360 if (angs[(i + 1) % n] - 24) < angs[i] + 24 else 0))
+        x1, y1 = cx + R * math.cos(a1), cy + R * math.sin(a1)
+        x2, y2 = cx + R * math.cos(a2), cy + R * math.sin(a2)
+        arc = f"M{x1:.0f} {y1:.0f} A{R} {R} 0 0 1 {x2:.0f} {y2:.0f}"
+        t_arc = 0.35
+        S.svg(path_el(arc, 0, 0.6), b, t_arc, "draw", 0.7)
+        ang_t = math.degrees(a2) + 90
+        tri = f"<polygon points='0,-17 15,13 -15,13' fill='#fff' transform='translate({x2:.0f} {y2:.0f}) rotate({ang_t:.0f})'/>"
+        S.svg(tri, b, t_arc + 0.5, "fade", 0.2)
+
+
+def L_icon(S, d, ctx):
+    S.title(d["title"])
+    S.add(badge(d["icon"], 340), 540, 790, 0, 0.12, "pop", 0.6, sfx="pop")
+    if d.get("label"):
+        S.add(pill(d["label"], "ol"), 540, 1040, 0, 0.45, "rise", 0.5, sfx=None)
+    if d.get("sub"):
+        S.add(f"<div class='txt' style='font-size:42px;opacity:.85'>{esc(d['sub'])}</div>", 540, 1130, 1 if len(S.beats) > 1 else 0,
+              0.1 if len(S.beats) > 1 else 1.0, "fade", 0.5, sfx=None)
+
+
+LAYOUTS = {"hook": L_hook, "outro": L_outro, "compare": L_compare, "checklist": L_checklist, "bigstat": L_bigstat,
+           "graph": L_graph, "steps": L_steps, "bars": L_bars, "quote": L_quote, "crowd": L_crowd,
+           "timeline": L_timeline, "loop": L_loop, "icon": L_icon}
+
+
+# ------------------------------------------------------------------ storyboard: validation + local fallback director
+CURVES = ("up", "flat", "down", "wave")
+MARKS_OK = ("check", "cross", "none")
+STOP_START = {"و", "اما", "ولی", "پس", "که", "این", "آن", "یک", "برای", "چون", "اگر", "هر", "همه", "ما", "تو", "من",
+              "آیا", "وقتی", "ولی", "یعنی", "حالا", "خب", "بعد"}
+MIN_DUR = {"hook": 2.4, "outro": 4.2, "graph": 5.2, "timeline": 4.2, "loop": 4.2, "steps": 3.6, "bigstat": 3.2,
+           "compare": 3.2, "checklist": 3.4, "bars": 3.4, "crowd": 3.2}
+
+
+def _s(v, n=60):
+    return clip(fix_persian(strip_marks(str(v))), n) if v not in (None, "") else ""
+
+
+def _num(v):
+    m = _NUM_RE.match(fix_persian(str(v or "")).translate(_TO_EN).replace("٬", ","))
+    if not m:
+        return None
+    try:
+        return float(m.group(2).replace(",", ""))
+    except ValueError:
+        return None
+
+
+def _icon(v):
+    v = str(v or "").strip().lower()
+    return v if v in ICONS else None
+
+
+def sentences(text):
+    parts = re.split(r"(?<=[.!؟?…])\s+", " ".join(str(text).split()))
+    return [p.strip() for p in parts if p.strip()]
+
+
+def _norm_scene(sc):
+    """One raw scene dict (from the AI director or from heuristic_story) -> validated scene or None."""
+    if not isinstance(sc, dict):
+        return None
+    data = dict(sc.get("data") or {})
+    for k, v in sc.items():                              # tolerate fields written beside "data"
+        if k not in ("data", "say", "layout", "title", "pose") and k not in data:
+            data[k] = v
+    say = sc.get("say") or sc.get("narration") or sc.get("text") or []
+    if isinstance(say, str):
+        say = sentences(say)
+    say = [fix_persian(str(x)).strip() for x in say if str(x).strip()]
+    say = [x if re.search(r"[.!؟?…]$", x) else x.rstrip("،,؛;:") + "." for x in say]
+    if not say:
+        return None
+    layout = str(sc.get("layout") or "icon").strip().lower()
+    if layout not in LAYOUTS or layout in ("hook", "outro"):
+        layout = "icon"
+    title = _s(sc.get("title"), 34)
+    d = {"title": title}
+
+    if layout == "compare":
+        items = [{"label": _s(i.get("label"), 24), "value": _s(i.get("value"), 22), "icon": _icon(i.get("icon"))}
+                 for i in (data.get("items") or []) if isinstance(i, dict) and i.get("label")]
+        if items:
+            d["items"] = items[:3]
+        else:
+            layout = "icon"
+    elif layout == "checklist":
+        rows = []
+        for r in data.get("rows") or []:
+            if isinstance(r, str):
+                r = {"text": r}
+            if isinstance(r, dict) and r.get("text"):
+                mk = str(r.get("mark", "check")).lower()
+                rows.append({"text": _s(r["text"], 30), "mark": mk if mk in MARKS_OK else "check"})
+        if len(rows) >= 2:
+            d["rows"], d["heading"] = rows[:5], _s(data.get("heading"), 30)
+        else:
+            layout = "icon"
+    elif layout == "bigstat":
+        if data.get("value") not in (None, ""):
+            d.update(value=_s(data["value"], 26), caption=_s(data.get("caption"), 34), icon=_icon(data.get("icon")))
+        else:
+            layout = "icon"
+    elif layout == "graph":
+        curve = str(data.get("curve", "up")).lower()
+        d.update(curve=curve if curve in CURVES else "up", end_text=_s(data.get("end_text"), 20),
+                 x_label=_s(data.get("x_label"), 16), y_label=_s(data.get("y_label"), 16),
+                 tags=[_s(t, 18) for t in (data.get("tags") or []) if t][:3])
+    elif layout == "steps":
+        steps = [_s(x if isinstance(x, str) else (x or {}).get("text", ""), 22) for x in (data.get("steps") or [])]
+        steps = [x for x in steps if x]
+        if len(steps) >= 2:
+            d["steps"] = steps[:5]
+        else:
+            layout = "icon"
+    elif layout == "bars":
+        bars = []
+        for b in data.get("bars") or []:
+            if not isinstance(b, dict) or not b.get("label"):
+                continue
+            val = b.get("value")
+            val = _num(b.get("text")) if val in (None, "") else _num(val)
+            if val is None:
+                continue
+            bars.append({"label": _s(b["label"], 18), "value": abs(val), "text": _s(b.get("text"), 14), "hot": bool(b.get("hot"))})
+        if len(bars) >= 2:
+            d["bars"] = bars[:4]
+        else:
+            layout = "icon"
+    elif layout == "quote":
+        d.update(text=_s(data.get("text") or say[0], 90), sub=_s(data.get("sub"), 30), icon=_icon(data.get("icon")))
+    elif layout == "crowd":
+        people = [{"tag": _s(p.get("tag"), 16), "label": _s(p.get("label"), 16), "hero": bool(p.get("hero"))}
+                  for p in (data.get("people") or []) if isinstance(p, dict)]
+        if people:
+            d.update(people=people[:4], text=_s(data.get("text"), 70))
+        else:
+            layout = "icon"
+    elif layout == "timeline":
+        pts = [{"label": _s(p.get("label"), 16), "sub": _s(p.get("sub"), 18)}
+               for p in (data.get("points") or []) if isinstance(p, dict) and p.get("label")]
+        if len(pts) >= 2:
+            d["points"] = pts[:5]
+        else:
+            layout = "icon"
+    elif layout == "loop":
+        nodes = [_s(x if isinstance(x, str) else (x or {}).get("text", ""), 16) for x in (data.get("nodes") or [])]
+        nodes = [x for x in nodes if x]
+        if len(nodes) >= 2:
+            d.update(nodes=nodes[:4], icon=_icon(data.get("icon")))
+        else:
+            layout = "icon"
+    if layout == "icon":
+        d.update(icon=_icon(data.get("icon")), label=_s(data.get("label") or d.get("title"), 26), sub=_s(data.get("sub"), 50))
+        if d["label"] == d["title"]:
+            d["label"] = ""
+    return {"layout": layout, "title": title, "say": say, "pose": pose_name(sc.get("pose"), layout),
+            "poses": [pose_name(p, layout) for p in (sc.get("poses") or [])][:6], "d": d}
+
+
+def normalize_story(raw):
+    """Raw storyboard dict -> {'hook','tag','scenes':[hook, ..., outro]} with every scene validated.
+    Schema (what bot.py asks the AI for):
+      {"hook": "...", "tag": "...", "scenes": [{"layout": "...", "title": "...", "say": ["sentence", ...],
+        "pose": "...", "data": {...layout fields...}}]}
     """
-    brows_svg = ""
-    mouth_svg = '<path d="M115 86 Q125 93 135 86" stroke="#0F172A" stroke-width="2.8" stroke-linecap="round"/>'
-    extra_fx = ""
-
-    if wolf == "happy":
-        mouth_svg = '<path d="M113 85 Q125 97 137 85 Z" fill="#EF4444" stroke="#0F172A" stroke-width="2.2"/>'
-        extra_fx = f'<circle cx="152" cy="40" r="5" fill="{accent}"/>'
-    elif wolf == "sad":
-        brows_svg = """
-          <line x1="88" y1="60" x2="101" y2="56" stroke="#0F172A" stroke-width="2.6" stroke-linecap="round"/>
-          <line x1="112" y1="56" x2="125" y2="60" stroke="#0F172A" stroke-width="2.6" stroke-linecap="round"/>
-        """
-        mouth_svg = '<path d="M115 92 Q125 84 135 92" stroke="#0F172A" stroke-width="2.8" stroke-linecap="round"/>'
-    elif wolf == "cry":
-        brows_svg = """
-          <line x1="87" y1="61" x2="101" y2="55" stroke="#0F172A" stroke-width="2.8" stroke-linecap="round"/>
-          <line x1="112" y1="55" x2="126" y2="61" stroke="#0F172A" stroke-width="2.8" stroke-linecap="round"/>
-        """
-        mouth_svg = '<ellipse cx="125" cy="91" rx="8" ry="6" fill="#0F172A"/>'
-        extra_fx = """
-          <path d="M95 73 C91 81, 91 88, 95 90 C99 88, 99 81, 95 73 Z" fill="#38BDF8"/>
-          <path d="M117 73 C113 81, 113 88, 117 90 C121 88, 121 81, 117 73 Z" fill="#38BDF8"/>
-        """
-    elif wolf == "upset":
-        brows_svg = """
-          <line x1="88" y1="56" x2="102" y2="62" stroke="#0F172A" stroke-width="3" stroke-linecap="round"/>
-          <line x1="111" y1="62" x2="125" y2="56" stroke="#0F172A" stroke-width="3" stroke-linecap="round"/>
-        """
-        mouth_svg = '<path d="M115 89 L135 89" stroke="#0F172A" stroke-width="3" stroke-linecap="round"/>'
-    elif wolf == "question":
-        eyes_svg = """
-          <circle cx="95" cy="67" r="6" fill="#0F172A"/>
-          <circle cx="96.5" cy="65" r="2" fill="#FFFFFF"/>
-          <circle cx="117" cy="66" r="4.5" fill="#0F172A"/>
-        """
-        mouth_svg = '<circle cx="125" cy="89" r="5" fill="none" stroke="#0F172A" stroke-width="2.6"/>'
-        extra_fx = f'<text x="150" y="42" fill="{accent}" font-size="30" font-weight="900">؟</text>'
-    elif wolf == "understand":
-        mouth_svg = '<path d="M114 86 Q125 95 136 86" stroke="#0F172A" stroke-width="2.8" stroke-linecap="round"/>'
-        extra_fx = f"""
-          <circle cx="148" cy="34" r="13" fill="{accent}" opacity="0.25"/>
-          <path d="M148 25 L148 39 M141 32 L155 32" stroke="{accent}" stroke-width="3" stroke-linecap="round"/>
-        """
-    elif wolf == "fear":
-        eyes_svg = """
-          <circle cx="95" cy="67" r="7.5" fill="#FFFFFF" stroke="#0F172A" stroke-width="2.5"/>
-          <circle cx="96" cy="67" r="3" fill="#0F172A"/>
-          <circle cx="117" cy="67" r="7.5" fill="#FFFFFF" stroke="#0F172A" stroke-width="2.5"/>
-          <circle cx="118" cy="67" r="3" fill="#0F172A"/>
-        """
-        mouth_svg = '<ellipse cx="125" cy="91" rx="7" ry="8" fill="#0F172A"/>'
-    elif wolf == "run":
-        extra_fx = f"""
-          <line x1="22" y1="125" x2="52" y2="125" stroke="{accent}" stroke-width="3.5" stroke-linecap="round"/>
-          <line x1="16" y1="145" x2="48" y2="145" stroke="#94A3B8" stroke-width="3" stroke-linecap="round"/>
-        """
-    elif wolf == "choice":
-        extra_fx = f"""
-          <text x="148" y="38" fill="#22C55E" font-size="22" font-weight="900">✓</text>
-          <text x="52" y="38" fill="#EF4444" font-size="22" font-weight="900">✕</text>
-        """
-
-    tie = f'<polygon points="101,115 95,148 101,157 107,148" fill="{accent}"/>' if suit else ""
-    run_cls = " wolf-run" if wolf == "run" else ""
-
-    return f"""
-    <div class="wolf-wrap{run_cls}">
-      <div class="wolf-glow" style="background: radial-gradient(circle, {pal['soft']} 0%, transparent 72%);"></div>
-      {pointer_arrow_svg(pdir, accent)}
-      <svg width="235" height="245" viewBox="0 0 215 230" fill="none" xmlns="http://www.w3.org/2000/svg">
-        <path d="M62 162 C28 158, 22 128, 42 122 C54 118, 64 136, 70 148 Z"
-              fill="#64748B" stroke="#0F172A" stroke-width="3"/>
-        <path d="M35 130 C28 124, 34 118, 44 122" stroke="#F8FAFC" stroke-width="4" stroke-linecap="round"/>
-
-        <rect x="78" y="172" width="16" height="36" rx="7" fill="#64748B" stroke="#0F172A" stroke-width="3"/>
-        <rect x="108" y="172" width="16" height="36" rx="7" fill="#64748B" stroke="#0F172A" stroke-width="3"/>
-        <ellipse cx="88" cy="208" rx="13" ry="6" fill="#E2E8F0"/>
-        <ellipse cx="118" cy="208" rx="13" ry="6" fill="#E2E8F0"/>
-
-        <rect x="70" y="106" width="62" height="72" rx="22"
-              fill="{shirt_color}" stroke="{shirt_stroke}" stroke-width="3.5"/>
-        {tie}
-
-        <polygon points="68,54 62,20 88,42" fill="#475569" stroke="#0F172A" stroke-width="3"/>
-        <polygon points="71,49 67,28 83,42" fill="#CBD5E1"/>
-        <polygon points="118,42 140,18 134,54" fill="#475569" stroke="#0F172A" stroke-width="3"/>
-        <polygon points="121,42 135,27 131,49" fill="#CBD5E1"/>
-
-        <ellipse cx="101" cy="74" rx="37" ry="33" fill="#64748B" stroke="#0F172A" stroke-width="3.5"/>
-        <path d="M72 78 C78 96, 124 96, 130 78 C122 84, 80 84, 72 78 Z" fill="#E2E8F0"/>
-        <ellipse cx="123" cy="79" rx="18" ry="13" fill="#F8FAFC" stroke="#0F172A" stroke-width="3"/>
-        <ellipse cx="136" cy="75" rx="6" ry="4.5" fill="#0F172A"/>
-        {eyes_svg}
-        {brows_svg}
-        {mouth_svg}
-
-        <path d="M67 52 C70 30, 128 30, 132 52 Z" fill="#F8FAFC" stroke="#0F172A" stroke-width="3.5"/>
-        <path d="M88 34 L112 34" stroke="{accent}" stroke-width="3.5" stroke-linecap="round"/>
-        <path d="M95 51 L148 53 C152 53, 152 58, 145 58 L95 56 Z" fill="#CBD5E1" stroke="#0F172A" stroke-width="3"/>
-
-        <rect x="56" y="116" width="15" height="42" rx="7.5" transform="rotate(12 56 116)"
-              fill="{shirt_color}" stroke="{shirt_stroke}" stroke-width="3"/>
-        <rect x="131" y="116" width="15" height="42" rx="7.5" transform="rotate(-12 131 116)"
-              fill="{shirt_color}" stroke="{shirt_stroke}" stroke-width="3"/>
-        {extra_fx}
-      </svg>
-    </div>"""
+    raw = raw if isinstance(raw, dict) else {}
+    hook = _s(raw.get("hook"), 110)
+    scenes = [s for s in (_norm_scene(x) for x in raw.get("scenes") or []) if s]
+    if not scenes:
+        raise ValueError("storyboard has no usable scenes")
+    if not hook:
+        hook = clip(re.split(r"[.؟?!]", scenes[0]["say"][0])[0], 80)
+    first = {"layout": "hook", "title": "", "say": [hook], "pose": "wave", "poses": [], "d": {"text": hook, "hl": _s(raw.get("hl"), 20)}}
+    last = {"layout": "outro", "title": "", "say": [CTA_SPEECH] if CTA_SPEECH else ["."], "pose": "love", "poses": [],
+            "d": {"text": SLOGAN}}
+    return {"hook": hook, "tag": _s(raw.get("tag"), 20) or "آموزشی", "scenes": [first] + scenes + [last]}
 
 
-# ------------------------------------------------------------------ Visual Stage Templates (with ✓ and ✕)
-def stage_graphic(visual, title, body, idx, pal):
-    clean_body = clean_display(body)
-    nums = re.findall(r"[۰-۹0-9,،.+٪$]+", clean_body)
-    big_num = nums[0] if nums else "۱۰۰٪"
-    accent = pal["accent"]
-    ok_c = pal["ok"]
-    bad_c = pal["bad"]
-
-    if visual in ("compare", "choice"):
-        parts = re.split(r"\s+(?:در برابر|یا|ولی|اما|و)\s+", title)
-        right_lbl = parts[0] if parts else "گزینه اول"
-        left_lbl = parts[1] if len(parts) > 1 else "گزینه دوم"
-        return f"""
-        <div class="stage-grid-2">
-          <div class="node-col">
-            <div class="circle-icon" style="border-color: {ok_c};">
-              <span class="sym-big" style="color: {ok_c};">✓</span>
-            </div>
-            <div class="node-label">{html.escape(right_lbl)}</div>
-          </div>
-          <div class="v-dashed"></div>
-          <div class="node-col">
-            <div class="circle-icon" style="border-color: {bad_c};">
-              <span class="sym-big" style="color: {bad_c};">✕</span>
-            </div>
-            <div class="node-label">{html.escape(left_lbl)}</div>
-          </div>
-        </div>"""
-
-    if visual == "verdict":
-        is_bad = any(k in norm(title + " " + clean_body) for k in ("غلط", "اشتباه", "ممنوع", "بده", "نکن"))
-        sym = "✕" if is_bad else "✓"
-        col = bad_c if is_bad else ok_c
-        return f"""
-        <div class="outline-box center-box" style="border-color: {col};">
-          <div class="verdict-circle" style="background: {col}; color: #09090B;">{sym}</div>
-          <div class="stat-main" style="color: {col};">{html.escape(title)}</div>
-          <div class="stat-sub">{html.escape(clean_body[:70])}</div>
-        </div>"""
-
-    if visual == "checklist":
-        chunks = [c.strip() for c in re.split(r"[،؛.]", clean_body) if len(c.strip()) > 3][:3]
-        while len(chunks) < 3:
-            chunks.append(["اشتباه رایج اول", "استمرار روزانه", "اقدام هدفمند"][len(chunks)])
-        rows = ""
-        for i, item in enumerate(chunks):
-            is_ok = (i > 0)
-            mark = "✓" if is_ok else "✕"
-            bg_c = ok_c if is_ok else bad_c
-            rows += f"""
-            <div class="chk-row">
-              <span class="chk-badge" style="background: {bg_c}; color: #09090B;">{mark}</span>
-              <span class="chk-text">{html.escape(item[:30])}</span>
-            </div>"""
-        return f"""
-        <div class="outline-box" style="border-color: {accent};">
-          <div class="box-pill" style="border-color: {accent};">{html.escape(title)}</div>
-          {rows}
-        </div>"""
-
-    if visual == "curve":
-        return f"""
-        <div class="chart-box">
-          <div class="stat-top">روند استمرار<br><span style="color: {accent};">{html.escape(big_num)}</span></div>
-          <svg width="780" height="480" viewBox="0 0 780 480" fill="none">
-            <line x1="90" y1="420" x2="720" y2="420" stroke="#94A3B8" stroke-width="3"/>
-            <line x1="90" y1="420" x2="90" y2="40" stroke="#94A3B8" stroke-width="3"/>
-            <path d="M110 405 C 320 395, 510 285, 665 65" stroke="{accent}" stroke-width="7" stroke-linecap="round"/>
-            <circle cx="665" cy="65" r="13" fill="{accent}"/>
-            <rect x="230" y="325" width="185" height="42" rx="10" fill="#111827" stroke="{bad_c}" stroke-width="2"/>
-            <text x="322" y="353" fill="#F8FAFC" font-size="22" font-family="Vazirmatn, Tahoma, sans-serif" text-anchor="middle">✕ فقط شانس!</text>
-            <rect x="445" y="275" width="205" height="42" rx="10" fill="#111827" stroke="{ok_c}" stroke-width="2"/>
-            <text x="547" y="303" fill="#F8FAFC" font-size="22" font-family="Vazirmatn, Tahoma, sans-serif" text-anchor="middle">✓ اثر مرکب</text>
-          </svg>
-        </div>"""
-
-    if visual == "steps":
-        return f"""
-        <div class="steps-box">
-          <div class="step-metric">
-            <div class="step-sub">گام عملی</div>
-            <div class="step-val" style="color: {accent};">{html.escape(big_num)}</div>
-          </div>
-          <svg width="820" height="340" viewBox="0 0 820 340" fill="none">
-            <rect x="120" y="220" width="170" height="44" rx="10" fill="#111827" stroke="#94A3B8" stroke-width="3"/>
-            <rect x="315" y="165" width="170" height="44" rx="10" fill="#111827" stroke="{accent}" stroke-width="3"/>
-            <rect x="510" y="110" width="170" height="44" rx="10" fill="#111827" stroke="{ok_c}" stroke-width="3.5"/>
-            <path d="M290 242 L315 187 M485 187 L510 132" stroke="{accent}" stroke-width="3" stroke-dasharray="6 5"/>
-          </svg>
-        </div>"""
-
-    if visual == "launch":
-        return f"""
-        <div class="launch-box">
-          <div class="ver-tag" style="border-color: {accent}; color: {accent};">نسخه {(idx % 3) + 1}</div>
-          <svg width="310" height="330" viewBox="0 0 240 260" fill="none">
-            <path d="M120 25 C155 70, 160 130, 148 180 L92 180 C80 130, 85 70, 120 25 Z"
-                  fill="#111827" stroke="{accent}" stroke-width="5"/>
-            <circle cx="120" cy="105" r="18" stroke="#FFFFFF" stroke-width="4"/>
-            <path d="M92 145 L62 180 L92 180 Z" fill="{accent}"/>
-            <path d="M148 145 L178 180 L148 180 Z" fill="{accent}"/>
-            <path d="M104 190 Q120 240 136 190" stroke="{ok_c}" stroke-width="5" stroke-linecap="round"/>
-          </svg>
-        </div>"""
-
-    return f"""
-    <div class="outline-box center-box" style="border-color: {accent};">
-      <div class="stat-main" style="color: {accent};">{html.escape(title)}</div>
-      <div class="stat-sub">{html.escape(clean_body[:70])}</div>
-    </div>"""
+def story_text(story):
+    """All narration of a storyboard as plain text (used for caption, word counts)."""
+    return "\n".join(" ".join(s["say"]) for s in story["scenes"][1:-1])
 
 
-def scene_html(title, body, visual, wolf, pdir, idx, total_scenes):
-    pal = ACCENT_CYCLE[idx % len(ACCENT_CYCLE)]
-    accent = pal["accent"]
-    prog = int(((idx + 1) / max(1, total_scenes)) * 100)
-
-    return f"""<!doctype html>
-<html lang="fa" dir="rtl">
-<head>
-<meta charset="utf-8">
-{FONT_LINK}
-<style>
-  * {{ box-sizing: border-box; margin: 0; padding: 0; }}
-  body {{
-    width: {W}px; height: {H}px; overflow: hidden;
-    background: #060608;
-    background-image: radial-gradient(rgba(255,255,255,0.08) 1px, transparent 0);
-    background-size: 28px 28px;
-    color: #FFFFFF;
-    font-family: {FONT};
-    position: relative;
-  }}
-  .top-bar {{
-    position: absolute; top: 140px; left: 140px; right: 140px; height: 5px;
-    background: rgba(255,255,255,0.12); border-radius: 99px; overflow: hidden;
-  }}
-  .top-bar > span {{
-    display: block; height: 100%; width: {prog}%; background: {accent};
-  }}
-  .pill-header {{
-    position: absolute; top: {SAFE_TOP}px; left: 50%; transform: translateX(-50%);
-    background: #F8FAFC; color: #09090B;
-    border: 3px solid {accent};
-    font-weight: 900; font-size: 40px;
-    padding: 14px 44px; border-radius: 999px;
-    white-space: nowrap;
-    box-shadow: 0 0 36px {pal['soft']};
-  }}
-  .stage-area {{
-    position: absolute; top: 405px; left: {SAFE_SIDE}px; right: {SAFE_SIDE}px; height: 810px;
-    display: flex; align-items: center; justify-content: center;
-  }}
-  .stage-grid-2 {{
-    display: flex; align-items: center; justify-content: space-around; width: 100%;
-  }}
-  .node-col {{ display: flex; flex-direction: column; align-items: center; gap: 24px; }}
-  .circle-icon {{
-    width: 155px; height: 155px; border-radius: 50%;
-    border: 4px solid #FFFFFF; background: #0D0E12;
-    display: flex; align-items: center; justify-content: center;
-  }}
-  .sym-big {{ font-size: 74px; font-weight: 900; line-height: 1; }}
-  .verdict-circle {{
-    width: 92px; height: 92px; border-radius: 50%;
-    font-size: 52px; font-weight: 900;
-    display: flex; align-items: center; justify-content: center;
-    margin: 0 auto 22px;
-  }}
-  .node-label {{ font-size: 40px; font-weight: 800; }}
-  .v-dashed {{ height: 340px; border-left: 3px dashed rgba(255,255,255,0.28); }}
-  .outline-box {{
-    width: 820px; border: 3px solid rgba(255,255,255,0.75);
-    border-radius: 32px; padding: 54px 44px 44px; position: relative;
-    background: rgba(12,13,18,0.88);
-  }}
-  .center-box {{ text-align: center; padding: 58px 48px; }}
-  .box-pill {{
-    position: absolute; top: -28px; left: 50%; transform: translateX(-50%);
-    background: #111827; border: 2.5px solid #FFFFFF; color: #FFFFFF;
-    padding: 8px 32px; border-radius: 999px; font-size: 30px; font-weight: 800;
-  }}
-  .chk-row {{
-    display: flex; align-items: center; gap: 24px;
-    padding: 18px 16px; border-bottom: 1px solid rgba(255,255,255,0.1);
-    font-size: 36px; font-weight: 700;
-  }}
-  .chk-row:last-child {{ border-bottom: none; }}
-  .chk-badge {{
-    width: 52px; height: 52px; border-radius: 50%;
-    display: flex; align-items: center; justify-content: center;
-    font-size: 30px; font-weight: 900; flex-shrink: 0;
-  }}
-  .stat-main {{ font-family: {DISPLAY}; font-size: 70px; line-height: 1.25; margin-bottom: 20px; }}
-  .stat-sub {{ font-size: 36px; color: #E2E8F0; line-height: 1.55; font-weight: 600; }}
-  .chart-box, .steps-box, .launch-box {{
-    display: flex; flex-direction: column; align-items: center; width: 100%;
-  }}
-  .stat-top {{ text-align: center; font-size: 30px; color: #94A3B8; margin-bottom: 10px; }}
-  .stat-top span {{ font-size: 58px; font-weight: 900; }}
-  .step-metric {{ text-align: center; margin-bottom: 14px; }}
-  .step-sub {{ font-size: 30px; color: #94A3B8; }}
-  .step-val {{ font-size: 64px; font-weight: 900; }}
-  .ver-tag {{
-    border: 2.5px solid #FFFFFF; border-radius: 16px; padding: 10px 28px;
-    font-size: 34px; font-weight: 800; margin-bottom: 22px;
-  }}
-  .caption-strip {{
-    position: absolute; bottom: 420px; left: {SAFE_SIDE}px; right: {SAFE_SIDE}px;
-    text-align: center; font-size: 36px; font-weight: 700; color: #F1F5F9;
-    line-height: 1.5; text-shadow: 0 2px 14px #000;
-  }}
-  .floor-line {{
-    position: absolute; bottom: 355px; left: 0; right: 0;
-    border-top: 4px dashed rgba(255,255,255,0.34);
-  }}
-  .wolf-wrap {{
-    position: absolute; bottom: 346px; right: 135px;
-    display: flex; align-items: center; justify-content: center;
-  }}
-  .wolf-run {{ right: 195px; }}
-  .wolf-glow {{
-    position: absolute; width: 230px; height: 230px; border-radius: 50%;
-    z-index: -1;
-  }}
-  .dir-arrow {{
-    position: absolute; top: -48px; left: 50%; margin-left: -28px;
-  }}
-  .watermark {{
-    position: absolute; bottom: 295px; left: 50%; transform: translateX(-50%);
-    font-size: 24px; color: rgba(255,255,255,0.42);
-  }}
-</style>
-</head>
-<body>
-  <div class="top-bar"><span></span></div>
-  <div class="pill-header">{html.escape(title)}</div>
-  <div class="stage-area">
-    {stage_graphic(visual, title, body, idx, pal)}
-  </div>
-  <div class="caption-strip">{html.escape(clean_display(body))}</div>
-  <div class="floor-line"></div>
-  {wolf_svg(wolf, pdir, pal)}
-  <div class="watermark">{html.escape(BRAND_NAME)}</div>
-</body>
-</html>"""
+def _title_of(sentence):
+    words = [w for w in re.split(r"\s+", strip_marks(sentence)) if w]
+    while len(words) > 1 and words[0] in STOP_START:
+        words = words[1:]
+    return clip(" ".join(words[:3]).strip("،,.؟?!:؛"), 26)
 
 
-async def render_frames(html_jobs):
+def heuristic_story(text, hook=""):
+    """Offline director: paragraphs -> scenes, layout picked from simple cues. Used when the AI director fails."""
+    text = text.strip()
+    paras = [" ".join(p.split()) for p in re.split(r"\n\s*\n|\n", text) if p.strip()]
+    paras = [p for p in paras if not p.startswith("#")]
+    sents = sentences(" ".join(paras))
+    if not hook:
+        hook = clip(re.split(r"[.؟?!]", sents[0])[0], 80) if sents else ""
+        if len(sents) > 1:                      # the hook is spoken on its own: do not repeat it in scene 1
+            first = sents[0]
+            paras[0] = " ".join(paras[0].replace(first, "", 1).split()) or paras[0]
+            if not paras[0].strip():
+                paras = paras[1:]
+            sents = sents[1:]
+    groups = []
+    if len(paras) > 1:
+        groups = [sentences(p) for p in paras]
+    else:
+        cur = []
+        for s in sents:
+            if cur and (len(cur) >= 2 or len(" ".join(cur + [s])) > 170):
+                groups.append(cur)
+                cur = []
+            cur.append(s)
+        if cur:
+            groups.append(cur)
+    scenes, rot = [], 0
+    cycle = ("icon", "quote", "icon", "steps_or_quote")
+    for g in groups:
+        joined = " ".join(g)
+        plain = fix_persian(strip_marks(joined))
+        layout, data = None, {}
+        m = re.search(r"([\d۰-۹][\d۰-۹٬,.٫]*)\s*(درصد|٪|%|تومان|دلار|میلیون|میلیارد|هزار|ساعت|روز|ماه|سال|برابر|نفر|بار|دقیقه)?", plain)
+        if m and len(re.sub(r"\D", "", m.group(1).translate(_TO_EN))) >= 1:
+            layout = "bigstat"
+            data = {"value": (m.group(1) + (" " + m.group(2) if m.group(2) else "")).strip(), "caption": _title_of(plain)}
+        elif plain.rstrip().endswith(("؟", "?")):
+            layout, data = "quote", {"text": clip(plain, 80)}
+        else:
+            pick = cycle[rot % len(cycle)]
+            rot += 1
+            if pick == "steps_or_quote":
+                parts = [p.strip() for p in re.split(r"[،,]", g[0]) if len(p.strip()) > 2]
+                if len(parts) >= 3:
+                    layout, data = "steps", {"steps": [clip(" ".join(x.split()[:3]), 22) for x in parts[:4]]}
+                else:
+                    layout, data = "quote", {"text": clip(g[0], 80)}
+            elif pick == "quote":
+                layout, data = "quote", {"text": clip(g[0], 80)}
+            else:
+                layout, data = "icon", {"label": _title_of(plain)}
+        scenes.append({"layout": layout, "title": _title_of(plain), "say": g, "data": data})
+    return {"hook": hook, "tag": "آموزشی", "scenes": scenes}
+
+
+# ------------------------------------------------------------------ icons: meaning-based, unique inside a video
+def _history_path():
+    base = os.environ.get("REEL_HISTORY_DIR")
+    return Path(base) / "wolf_icon_history.json" if base else None
+
+
+def _load_recent():
+    p = _history_path()
+    try:
+        runs = json.loads(p.read_text(encoding="utf-8")).get("runs", [])
+    except Exception:
+        runs = []
+    recent = {}
+    for run in runs[-4:]:
+        for k in run:
+            recent[k] = recent.get(k, 0) + 1
+    return runs, recent
+
+
+def assign_icons(story):
+    """Fill every missing icon by the meaning of its own text (never repeated inside one video)."""
+    runs, recent = _load_recent()
+    slots, reserved = [], set()
+    for sc in story["scenes"]:
+        d, ly = sc["d"], sc["layout"]
+        ctxt = " ".join(sc["say"])
+        if ly == "compare":
+            for it in d["items"]:
+                (reserved.add(it["icon"]) if it.get("icon") else slots.append((it, it["label"] + " " + it.get("value", ""), ctxt)))
+        elif ly in ("icon", "loop"):
+            (reserved.add(d["icon"]) if d.get("icon") else slots.append((d, (d.get("label") or sc["title"] or ctxt), ctxt)))
+    kinds = assign_unique_icon_kinds([(t, c) for _, t, c in slots], reserved=reserved, recent=recent)
+    for (holder, _, _), kind in zip(slots, kinds):
+        holder["icon"] = kind
+    used = sorted(reserved | set(kinds))
+    p = _history_path()
+    if p:
+        try:
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(json.dumps({"runs": (runs + [used])[-4:]}), encoding="utf-8")
+        except OSError:
+            pass
+
+
+# ------------------------------------------------------------------ voice for the whole reel (ONE request)
+async def prepare_voice(per_scene):
+    """per_scene: list (scene index) of sentence lists. Fills _VOICE_PARTS[(scene, sentence)]."""
+    _VOICE_PARTS.clear()
+    items = []
+    for idx, chunks in enumerate(per_scene):
+        for j, ch in enumerate(chunks):
+            sp = tts_safe_text(speakable(ch))
+            if sp:
+                items.append((idx, j, sp))
+    if not items:
+        return
+    kinds, text = [], ""
+    for n_, (idx, j, sp) in enumerate(items):
+        text += sp
+        nxt = items[n_ + 1] if n_ + 1 < len(items) else None
+        if nxt is None:
+            kinds.append(1.0)
+        elif nxt[0] != idx:
+            kinds.append(1.0)
+            text += "\n\n"
+        elif sp.rstrip()[-1:] in ".؟?!…":
+            kinds.append(1.0)
+            text += "\n"
+        elif sp.rstrip()[-1:] in "،,؛;:":
+            kinds.append(0.5)
+            text += " "
+        else:
+            kinds.append(0.0)
+            text += " "
+    wav = await synth(text)
+    parts = split_narration(wav, [sp for _, _, sp in items], kinds)
+    for (idx, j, _), part in zip(items, parts):
+        _VOICE_PARTS[(idx, j)] = part
+
+
+# ------------------------------------------------------------------ scene page
+def _png_size(path):
+    with open(path, "rb") as f:
+        head = f.read(24)
+    return int.from_bytes(head[16:20], "big"), int.from_bytes(head[20:24], "big")
+
+
+def scene_page(i, sc, beats, dur, prev, wolf_files, pose_dims, font_head, font_css, sub_texts):
+    """HTML of one scene + its sound events. prev = (last pose, last wolf x) of the previous scene or None."""
+    S = Stage(beats, dur)
+    LAYOUTS[sc["layout"]](S, dict(sc["d"], title=sc.get("title", "")), None)
+
+    wx = LAYOUT_WOLF_X.get(sc["layout"], 540)
+    flip = "1" if wx > 540 else "0"
+    seq = [(sc["pose"], 0.0)]
+    for k, p in enumerate(sc.get("poses") or []):
+        if k + 1 < len(beats):
+            seq.append((p, beats[k + 1]))
+    K = WOLF_H / 265.0
+    imgs = []
+    for n_, (pose, t0) in enumerate(seq):
+        pose = pose if pose in wolf_files else next(iter(wolf_files))
+        end = seq[n_ + 1][1] if n_ + 1 < len(seq) else dur + 5
+        pw, ph = pose_dims[pose]
+        imgs.append(f"<img src='wolf/{pose}.png' data-t='{t0}' data-e='{end}' data-flip='{flip}' "
+                    f"style='height:{round(ph * K)}px;width:{round(pw * K)}px'>")
+    x0 = prev[1] if prev else wx
+    pop0 = (prev is None) or (prev[0] != sc["pose"])
+    subs = ""
+    if SUBTITLES:
+        for (txt, a, b) in sub_texts:
+            subs += f"<div class='sub' data-t='{a:.3f}' data-e='{b:.3f}' style='visibility:hidden'>{esc(clean_display(txt))}</div>"
+    css = (STAGE_CSS.replace("__W__", str(W)).replace("__H__", str(H)).replace("__FONT__", FONT)
+           .replace("__RENDER__", FONT_RENDERING).replace("__G__", str(GROUND)).replace("__SUBY__", str(GROUND + 120)))
+    js = (STAGE_JS.replace("__DUR__", f"{dur:.3f}").replace("__EXIT__", str(EXIT_T))
+          .replace("__WOLF__", json.dumps({"x0": x0, "x1": wx, "pop0": pop0})))
+    page = (f"<!doctype html><html lang='fa' dir='rtl'><head><meta charset='utf-8'>{font_head}<style>{font_css}{css}</style></head>"
+            f"<body><div class='bgglow'></div><div class='ground'></div>{''.join(S.items)}"
+            f"<div id='wolf'><div class='glow'></div><div class='m'>{''.join(imgs)}</div></div>{subs}"
+            f"<script>{js}</script></body></html>")
+    return page, S.sfx, (seq[-1][0], wx)
+
+
+# ------------------------------------------------------------------ frames (Chromium) -> only unique frames are rendered
+async def render_frames(pages, counts, frames_dir, workers=RENDER_WORKERS):
     from playwright.async_api import async_playwright
+    frames_dir.mkdir(parents=True, exist_ok=True)
+    gi, rendered = 0, 0
     async with async_playwright() as p:
         browser = await p.chromium.launch()
-        page = await browser.new_page(viewport={"width": W, "height": H}, device_scale_factor=1)
-        for html_str, png_path in html_jobs:
-            await page.set_content(html_str, wait_until="load")
-            try:
-                await asyncio.wait_for(page.evaluate("document.fonts.ready"), timeout=4.0)
-            except Exception:
-                pass
-            await page.screenshot(path=str(png_path))
-        await browser.close()
+        try:
+            tabs = [await browser.new_page(viewport={"width": W, "height": H}) for _ in range(max(1, workers))]
+            for si, (html_path, nf) in enumerate(zip(pages, counts)):
+                await asyncio.gather(*[_load(t, html_path) for t in tabs])
+                sigs = [await tabs[0].evaluate("t => seek(t)", j / FPS) for j in range(nf)]
+                first = {}
+                for j, sg in enumerate(sigs):
+                    first.setdefault(sg, j)
+                reps = sorted(first.values())
+                tmp = {j: frames_dir / f"u{si:03d}_{j:05d}.jpg" for j in reps}
+
+                async def work(tab, mine):
+                    for j in mine:
+                        await tab.evaluate("t => seek(t)", j / FPS)
+                        await tab.screenshot(path=str(tmp[j]), type="jpeg", quality=92)
+                await asyncio.gather(*[work(t, reps[k::len(tabs)]) for k, t in enumerate(tabs)])
+                rendered += len(reps)
+                for j, sg in enumerate(sigs):
+                    dst = frames_dir / f"{gi + j:06d}.jpg"
+                    src = tmp[first[sg]]
+                    try:
+                        os.link(src, dst)
+                    except OSError:
+                        shutil.copy(src, dst)
+                for f in tmp.values():
+                    f.unlink(missing_ok=True)
+                gi += nf
+                print(f"[render] scene {si + 1}/{len(pages)}: {nf} frames ({len(reps)} unique)", flush=True)
+        finally:
+            await browser.close()
+    print(f"[render] {gi} frames, {rendered} rendered", flush=True)
 
 
-def render_clip(png_path, dur, out_mp4):
-    frames = max(1, int(round(dur * FPS)))
-    vf = (f"scale=1110:1974,"
-          f"zoompan=z='1+0.025*on/{frames}':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':"
-          f"d={frames}:s={W}x{H}:fps={FPS},format=yuv420p")
-    run(["ffmpeg", "-y", "-loop", "1", "-i", str(png_path),
-         "-vf", vf, "-t", f"{dur:.3f}", "-r", str(FPS),
-         "-c:v", "libx264", "-pix_fmt", "yuv420p", str(out_mp4)])
+async def _load(tab, html_path):
+    await tab.goto(html_path.as_uri(), wait_until="load")
+    await tab.evaluate("document.fonts.ready.then(() => true)")
+    await tab.evaluate("Promise.all([...document.images].map(i => i.decode ? i.decode().catch(() => 0) : 0))")
 
 
-async def build(hook, scenes, d, dst):
-    all_items = [{"title": hook, "text": hook, "visual": "compare", "wolf": "question", "dir": "up"}] + scenes
-    all_items.append({"title": "آقای استمرار", "text": CTA_SPEECH, "visual": "curve", "wolf": "suit", "dir": "up_right"})
+# ------------------------------------------------------------------ final mix
+def pick_music(seed_text):
+    here = Path(__file__).resolve().parent
+    files = sorted([*here.glob("music/*.mp3"), *here.glob("music/*.wav"), *here.glob("*.mp3"), *here.glob("*.wav")])
+    if not files:
+        return None
+    rnd = random.Random(int(hashlib.md5(seed_text.encode()).hexdigest(), 16))
+    return rnd.choice(files)
 
-    spoken_list = [speakable(item["text"]) for item in all_items]
-    full_tts_text = "\n".join(spoken_list)
-    full_wav = await synth(full_tts_text)
-    wav_parts = split_narration(full_wav, spoken_list)
 
-    html_jobs = []
-    audio_parts = []
-    clips = []
-    sfx_events = [(0.05, "impact")]
-    t_cursor = 0.0
+def assemble(frames_dir, voice_wav, sfx_wav, bed, bed_is_music, total, out):
+    cmd = ["ffmpeg", "-y", "-framerate", str(FPS), "-i", str(frames_dir / "%06d.jpg"), "-i", str(voice_wav)]
+    nxt, si, bi = 2, None, None
+    if sfx_wav:
+        cmd += ["-i", str(sfx_wav)]
+        si, nxt = nxt, nxt + 1
+    if bed:
+        if bed_is_music:
+            cmd += ["-stream_loop", "-1"]
+        cmd += ["-i", str(bed)]
+        bi, nxt = nxt, nxt + 1
+    voice_chain = ("highpass=f=70,equalizer=f=3200:t=q:w=1.2:g=2,"
+                   "acompressor=threshold=-18dB:ratio=3:attack=8:release=120:makeup=2")
+    fc, mix_in = "[0:v]format=yuv420p[vout];", ["[v1]"]
+    if bed or sfx_wav:
+        fc += f"[1:a]{voice_chain},asplit=3[v1][v2][v3];"
+    else:
+        fc += f"[1:a]{voice_chain}[v1];"
+    if bed:
+        vol = MUSIC_VOLUME if bed_is_music else BED_VOLUME
+        fc += (f"[{bi}:a]volume={vol},afade=t=in:d=1,afade=t=out:st={max(total - 1.5, 0):.3f}:d=1.5[b0];"
+               f"[b0][v2]sidechaincompress=threshold=0.015:ratio=12:attack=20:release=450[bd];")
+        mix_in.append("[bd]")
+    if sfx_wav:
+        fc += (f"[{si}:a]volume={SFX_VOLUME}[sf0];"
+               f"[sf0][v3]sidechaincompress=threshold=0.01:ratio=20:attack=5:release=250[sf];")
+        mix_in.append("[sf]")
+    fc += (f"{''.join(mix_in)}amix=inputs={len(mix_in)}:duration=first:normalize=0,"
+           f"loudnorm=I=-16:TP=-1.5:LRA=11,aresample=48000[aout]")
+    cmd += ["-filter_complex", fc, "-map", "[vout]", "-map", "[aout]", "-t", f"{total:.3f}",
+            "-c:v", "libx264", "-preset", PRESET_FINAL, "-crf", str(CRF_FINAL), "-profile:v", "high",
+            "-pix_fmt", "yuv420p", "-r", str(FPS), "-c:a", "aac", "-b:a", "160k", "-ar", "48000",
+            "-movflags", "+faststart", str(out)]
+    run(cmd)
 
-    for idx, (item, raw_w) in enumerate(zip(all_items, wav_parts)):
-        raw_p = d / f"raw_{idx}.wav"
-        pad_p = d / f"pad_{idx}.wav"
-        raw_p.write_bytes(raw_w)
-        pad = COVER_PAUSE if idx == 0 else (END_PAUSE if idx == len(all_items) - 1 else SCENE_PAUSE)
-        to_wav(raw_p, pad_p, pad)
-        dur = max(COVER_MIN if idx == 0 else 1.5, duration(pad_p))
-        if duration(pad_p) < dur:
-            sil = d / f"sil_{idx}.wav"
-            silence_wav(sil, dur - duration(pad_p))
-            merged = d / f"m_{idx}.wav"
-            concat_wavs([pad_p, sil], merged, d)
-            pad_p = merged
 
-        audio_parts.append(pad_p)
-        if idx > 0:
-            sfx_events.append((t_cursor, "whoosh" if idx % 2 else "pop"))
-        t_cursor += dur
+# ------------------------------------------------------------------ build
+def font_setup(d):
+    """Offline fonts if ./fonts exists (Vazirmatn / Estedad files), else Google Fonts."""
+    src = Path(__file__).resolve().parent / "fonts"
+    files = [p for p in sorted(src.glob("*")) if p.suffix.lower() in {".ttf", ".otf", ".woff", ".woff2"}] if src.is_dir() else []
+    if not files:
+        return FONT_LINK, ""
+    (d / "fonts").mkdir(exist_ok=True)
+    css = ""
+    weights = (("extrabold", 800), ("semibold", 600), ("medium", 500), ("bold", 700),
+               ("black", 900), ("light", 300), ("regular", 400))
+    for p in files:
+        shutil.copy(p, d / "fonts" / p.name)
+        low = p.name.lower()
+        family = "Estedad" if "estedad" in low else "Vazirmatn"
+        weight = next((w for k, w in weights if k in low), 400)
+        fmt = {".ttf": "truetype", ".otf": "opentype", ".woff": "woff", ".woff2": "woff2"}[p.suffix.lower()]
+        css += (f"@font-face{{font-family:'{family}';src:url('fonts/{p.name}') format('{fmt}');"
+                f"font-weight:{weight};font-display:block}}")
+    return "", css
 
-        png_p = d / f"frame_{idx}.png"
-        mp4_p = d / f"clip_{idx}.mp4"
-        html_jobs.append((
-            scene_html(item["title"], item["text"], item["visual"],
-                       item["wolf"], item.get("dir", "up"), idx, len(all_items)),
-            png_p
-        ))
-        clips.append((png_p, dur, mp4_p))
 
-    await render_frames(html_jobs)
-    for png_p, dur, mp4_p in clips:
-        render_clip(png_p, dur, mp4_p)
+async def build(story, d, dst):
+    scenes = story["scenes"]
+    n = len(scenes)
+    wolf_files = find_wolf_files()
+    if not wolf_files:
+        sys.exit("Wolf images not found: put wolf_01.png ... wolf_16.png in assets/wolf/ next to make_reel.py.")
+    (d / "wolf").mkdir()
+    dims = {}
+    for pose, src in wolf_files.items():
+        shutil.copy(src, d / "wolf" / f"{pose}.png")
+        dims[pose] = _png_size(src)
+    assign_icons(story)
+    font_head, font_css = font_setup(d)
 
-    voice_wav = d / "voice.wav"
-    concat_wavs(audio_parts, voice_wav, d)
-    total_dur = duration(voice_wav)
+    # 1) voice: one request, cut back into sentences; every scene's length comes from its narration
+    await prepare_voice([s["say"] for s in scenes])
+    audio = []
+    for i, sc in enumerate(scenes):
+        audio.append(await build_scene_audio(
+            i, sc["say"], d, min_total=MIN_DUR.get(sc["layout"], MIN_SCENE),
+            final_pause=END_PAUSE if i == n - 1 else SCENE_PAUSE, lead=OPENING_LEAD if i == 0 else 0.0))
+    durs = [a[2] for a in audio]
+    starts = [sum(durs[:i]) for i in range(n)]
+    total = sum(durs)
 
-    sfx_wav = d / "sfx.wav"
-    bed_wav = d / "bed.wav"
-    make_sfx(sfx_events, total_dur, sfx_wav)
-    make_bed(total_dur, bed_wav)
+    # 2) pages: every sentence of a scene is a beat (elements appear when it starts)
+    pages, counts, events, prev = [], [], [(0.05, "impact", 0.7)], None
+    cum = 0.0
+    for i, sc in enumerate(scenes):
+        timing = audio[i][1]
+        beats = [round(t0, 3) for (_, t0, _) in timing] or [0.0]
+        subs = [(txt, t0, t1) for (txt, t0, t1) in timing]
+        page, sfx, prev = scene_page(i, sc, beats, durs[i], prev, wolf_files, dims, font_head, font_css, subs)
+        f = d / f"scene_{i:02d}.html"
+        f.write_text(page, encoding="utf-8")
+        pages.append(f)
+        f0, f1 = round(cum * FPS), round((cum + durs[i]) * FPS)
+        counts.append(max(f1 - f0, 1))
+        cum += durs[i]
+        if i > 0:
+            events.append((max(starts[i] - 0.34, 0.0), "whoosh", 0.55))
+        last = -1.0
+        for (t, kind) in sorted(sfx):
+            if kind == "pop" and t - last < 0.09:
+                continue
+            if kind == "pop":
+                last = t
+            events.append((starts[i] + t, kind, 0.8 if kind == "pop" else 0.9))
 
-    vid_list = d / "vids.txt"
-    vid_list.write_text("\n".join(f"file '{c[2].resolve().as_posix()}'" for c in clips), encoding="utf-8")
-    raw_vid = d / "raw_vid.mp4"
-    run(["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", str(vid_list), "-c", "copy", str(raw_vid)])
+    # 3) frames
+    frames = d / "frames"
+    await render_frames(pages, counts, frames)
 
-    Path(dst).parent.mkdir(parents=True, exist_ok=True)
-    run([
-        "ffmpeg", "-y",
-        "-i", str(raw_vid),
-        "-i", str(voice_wav),
-        "-i", str(sfx_wav),
-        "-i", str(bed_wav),
-        "-filter_complex",
-        f"[1:a]aresample=48000,highpass=f=85,acompressor=threshold=-18dB:ratio=3,asplit=2[vx][vx_sc];"
-        f"[2:a]volume={SFX_VOLUME}[s];"
-        f"[3:a]volume={BED_VOLUME}[b];"
-        f"[b][vx_sc]sidechaincompress=threshold=0.02:ratio=6:attack=20:release=250[bd];"
-        f"[vx][s][bd]amix=inputs=3:duration=first:dropout_transition=2[a]",
-        "-map", "0:v", "-map", "[a]",
-        "-c:v", "libx264", "-crf", str(CRF_FINAL), "-preset", PRESET_FINAL, "-pix_fmt", "yuv420p",
-        "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", str(dst)
-    ])
+    # 4) sound + mux
+    voice = d / "voice.wav"
+    concat_wavs([a[0] for a in audio], voice, d)
+    sfx_wav = bed = None
+    bed_is_music = False
+    if SFX:
+        sfx_wav = d / "sfx.wav"
+        make_sfx(events, total, sfx_wav)
+    music = pick_music(story["hook"])
+    if music:
+        bed, bed_is_music = music, True
+    elif BED:
+        bed = d / "bed.wav"
+        make_bed(total, bed)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    assemble(frames, voice, sfx_wav, bed, bed_is_music, total, dst)
+    print(f"Build completed successfully: {dst}")
+    print(f"  length {total:.1f}s | {n} scenes | layouts: {' '.join(s['layout'] for s in scenes)}")
 
 
 def main():
     if len(sys.argv) < 3:
-        sys.exit("Usage: python make_reel.py input.txt out/reel.mp4")
-    src = Path(sys.argv[1]).read_text(encoding="utf-8")
-    hook, _, scenes = parse(src)
-    with tempfile.TemporaryDirectory() as td:
-        try:
-            asyncio.run(build(hook, scenes, Path(td), sys.argv[2]))
-        except TTSQuotaExhausted:
-            sys.exit(EXIT_QUOTA)
-        except TTSConfigError:
-            sys.exit(EXIT_CONFIG)
+        sys.exit("Usage: python make_reel.py job.json out/reel.mp4")
+    src, dst = Path(sys.argv[1]), Path(sys.argv[2])
+    story = normalize_story(json.loads(src.read_text(encoding="utf-8")))
+    try:
+        with tempfile.TemporaryDirectory() as t:
+            asyncio.run(build(story, Path(t), dst))
+    except TTSQuotaExhausted as exc:
+        print(f"STOPPED (quota): {exc}", file=sys.stderr)
+        sys.exit(EXIT_QUOTA)
+    except TTSConfigError as exc:
+        print(f"STOPPED (config): {exc}", file=sys.stderr)
+        sys.exit(EXIT_CONFIG)
 
 
 if __name__ == "__main__":
