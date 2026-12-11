@@ -34,7 +34,7 @@ import urllib.request
 from pathlib import Path
 
 from make_reel import (EXIT_CONFIG, EXIT_QUOTA, ICONS, LAYOUTS, POSE_ORDER, UA, clip, fix_persian,
-                       heuristic_story, norm, normalize_story, sentences, story_text, strip_marks)
+                       build_story, heuristic_story, norm, normalize_story, sentences, split_scenes, story_text, strip_marks)
 
 TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
 CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
@@ -117,49 +117,50 @@ ICON_NAMES = ("brain wallet coins banknote chart_bar chart_down growth rocket ta
               "piggy bank card price_tag percent gold_bar diamond sprout tree sun moon sleep coffee dumbbell runner "
               "warning stop_sign question exclamation check cross infinity repeat thumbs_up smile sad eye ear mask")
 
-DIRECTOR_PROMPT = f"""تو کارگردان ویدیوهای آموزشی کوتاه فارسی (ریلز) هستی.
+DIRECTOR_PROMPT = f"""تو کارگردان تصویریِ ویدیوهای آموزشی کوتاه فارسی (ریلز) هستی.
 سبک ویدیو: صحنه مشکی، دیاگرام‌های خطی ساده و سفید، یک تیتر کپسولی کوتاه بالای هر صحنه، و یک شخصیت گرگ
-با کت‌وشلوار مشکی که پایین صحنه روی خط زمین ایستاده و واکنش نشان می‌دهد. هر صحنه یک مفهوم را با یک دیاگرام
-ساده نشان می‌دهد و اجزای دیاگرام دقیقاً هم‌زمان با جمله‌ای که گوینده می‌گوید ظاهر می‌شوند.
+با کت‌وشلوار مشکی که پایین صحنه ایستاده و واکنش نشان می‌دهد. اجزای دیاگرام و «کلمات کلیدی» دقیقاً هم‌زمان با
+گفته شدنِ کلمه‌شان ظاهر می‌شوند.
 
-وظیفه: متن نویسنده را به صحنه‌های تصویری تبدیل کن و فقط یک JSON معتبر خروجی بده.
+ورودی: هوک احتمالی و فهرست شماره‌دار صحنه‌ها (هر صحنه چند جمله‌ی نهایی است). متن‌ها را تغییر نده و دوباره ننویس.
+وظیفه: برای هر صحنه فقط طرح تصویری بده. خروجی فقط یک JSON معتبر باشد.
 
-قوانین قطعی:
-۱. روایت دست‌نخورده: همه جمله‌های متن نویسنده، به همان ترتیب و با همان کلمات (و همان اعراب‌ها)، در آرایه‌های "say"
-   بیایند. هیچ جمله‌ای را حذف، خلاصه یا اضافه نکن. هر جمله را با . یا ؟ یا ! تمام کن.
-۲. هر صحنه ۱ تا ۳ جمله دارد. برای هر ۱۲ تا ۳۰ کلمه یک صحنه بساز (معمولاً ۶ تا ۱۲ صحنه).
-۳. "hook": یک جمله جذاب و کوتاه (۴ تا ۱۰ کلمه) که فقط از محتوای همین متن ساخته شده و بیننده را نگه می‌دارد.
-   "hl": یک کلمه کلیدی از همان هوک. هوک در "say" تکرار نمی‌شود.
-۴. "title": عنوان کوتاه صحنه (۲ تا ۴ کلمه، از کلمات خود متن).
-۵. تنوع: دو صحنه پشت‌سرهم layout یکسان نداشته باشند و در ویدیوهای بلند حداقل ۵ layout مختلف استفاده شود.
-   دیاگرام را بر اساس معنای صحنه انتخاب کن (مقایسه ← compare، فهرست/اشتباه‌ها ← checklist، عدد مهم ← bigstat،
-   رشد/افت/روند ← graph، مراحل ← steps، مقایسه مقدار ← bars، جمله کلیدی/قانون ← quote، واکنش مردم ← crowd،
-   زمان‌بندی ← timeline، چرخه/عادت ← loop، مفهوم کلی ← icon).
-۵.۱. برچسب‌ها کوتاه باشند (حداکثر ۳ کلمه). عدد یا آمار فقط اگر در متن نویسنده هست؛ هرگز آمار جدید نساز.
+قوانین:
+۱. "hook": جمله‌ی کوتاه و جذاب (۴ تا ۱۰ کلمه) فقط از محتوای همین متن (اگر هوک داده شده بود همان را بنویس).
+   "hl": یک کلمه‌ی کلیدی از هوک.
+۲. برای هر صحنه یک شیء با "i" (شماره‌ی صحنه)، "layout"، "title" (۲ تا ۴ کلمه‌ی کوتاه و گویا، نه بریده‌ی جمله)،
+   "pose"، "keys" و "data".
+۳. "keys": ۱ تا ۳ کلمه‌ی کلیدی مهم صحنه، دقیقاً با همان املای متن صحنه (یک کلمه یا دو کلمه)، به ترتیب گفته شدن؛
+   هر کدام با "icon" مناسب (اختیاری). این کلمات به‌صورت تصویر + برچسب ظاهر می‌شوند، پس اسم‌ها و مفاهیم تصویری‌پذیر
+   انتخاب کن (اختاپوس، قلب، خون، مغز، پول، زمان ...) نه فعل و قید.
+۴. تنوع: دو صحنه پشت‌سرهم layout یکسان نداشته باشند (به‌جز icon)، و در ویدیوی بلند حداقل ۵ layout مختلف استفاده شود.
+   دیاگرام را از روی معنای صحنه انتخاب کن (مقایسه ← compare، فهرست یا چند مورد ← checklist یا steps،
+   عدد مهم ← bigstat، رشد/افت/روند ← graph، مقایسه مقدار ← bars، جمله‌ی کلیدی/قانون ← quote،
+   واکنش مردم ← crowd، زمان‌بندی ← timeline، چرخه ← loop، مفهوم کلی ← icon).
+۵. برچسب‌ها کوتاه (حداکثر ۳ کلمه). عدد و آمار فقط اگر در متن همان صحنه هست؛ هرگز عدد جدید نساز.
+   متن داخل quote باید یک جمله‌ی کوتاه و ضربه‌ای (حداکثر ۹ کلمه) باشد، نه کپی کل صحنه.
 ۶. "pose" حالت گرگ است، یکی از: {" ".join(POSE_ORDER)}
    (wave سلام، thumbs تأیید، present توضیح دادن، think فکر، celebrate جشن، watch ساعت/زمان، panic نگرانی،
    secret رازگویی، laugh خنده، idea ایده، smug اعتمادبه‌نفس، shock شوک، coffee استراحت، tip نکته، skeptic تردید، love قدردانی).
-   حالت را با احساس صحنه هماهنگ کن و تکراری پشت‌سرهم نذار.
-۷. "icon" (اختیاری) یکی از: {ICON_NAMES}  (اگر مطمئن نیستی ننویس؛ سیستم خودش انتخاب می‌کند).
+   با احساس صحنه هماهنگ باشد و پشت‌سرهم تکراری نباشد. برای صحنه‌های چندجمله‌ای می‌توانی "poses" (حالت جمله‌های بعدی) بدهی.
+۷. "icon" اختیاری از: {ICON_NAMES}  (اگر مطمئن نیستی ننویس).
 
-layoutها و فیلدهای data (فقط فیلدهای لازم را بنویس):
+layoutها و data (فقط فیلدهای لازم):
 - compare: {{"items":[{{"label":"باهوش‌ترین","value":"۱۶۰","icon":"brain"}}, ... ۲ یا ۳ مورد]}}
-- checklist: {{"heading":"چی اشتباه پیش رفت؟","rows":[{{"text":"ثروتمند","mark":"cross"}},{{"text":"پرتلاش","mark":"check"}}]}}  (mark: check|cross|none)
-- bigstat: {{"value":"۹۹۹٬۰۰۰ تومان","caption":"هزینه اشتباه","icon":"coins"}}  (value عدد اصلی صحنه با واحد)
-- graph: {{"curve":"up|flat|down|wave","end_text":"+۷۶۲","x_label":"زمان","y_label":"نتیجه","tags":["شانس آوردی!"]}}
+- checklist: {{"heading":"چی اشتباه پیش رفت؟","rows":[{{"text":"ثروتمند","mark":"cross"}},{{"text":"پرتلاش","mark":"check"}}]}}
+- bigstat: {{"value":"۵۰۰ میلیون","caption":"نورون","icon":"brain"}}  (عدد اصلی صحنه با واحد)
+- graph: {{"curve":"up|flat|down|wave","end_text":"+۷۶۲","x_label":"زمان","y_label":"نتیجه","tags":["..."]}}
 - steps: {{"steps":["شروع","ادامه","نتیجه"]}}  (۲ تا ۵ مرحله)
 - bars: {{"bars":[{{"label":"هر روز","value":37,"text":"۳۷ برابر","hot":true}},{{"label":"هیچ‌وقت","value":1,"text":"۱ برابر"}}]}}
 - quote: {{"text":"اول عمل کن، بعد بفهم","sub":"از قبل معلوم نیست","icon":"bulb"}}
-- crowd: {{"text":"همه مطمئن بودن","people":[{{"tag":"عمرا!","label":"بقیه"}},{{"tag":"","label":"تو","hero":true}}]}}  (۱ تا ۴ نفر)
-- timeline: {{"points":[{{"label":"روز ۱","sub":"سخته"}},{{"label":"ماه ۱","sub":"عادت"}}]}}  (۲ تا ۵ نقطه)
-- loop: {{"nodes":["نشانه","عمل","پاداش"],"icon":"repeat"}}  (۲ تا ۴ گره)
+- crowd: {{"text":"همه مطمئن بودن","people":[{{"tag":"عمرا!","label":"بقیه"}},{{"tag":"","label":"تو","hero":true}}]}}
+- timeline: {{"points":[{{"label":"روز ۱","sub":"سخته"}},{{"label":"ماه ۱","sub":"عادت"}}]}}
+- loop: {{"nodes":["نشانه","عمل","پاداش"],"icon":"repeat"}}
 - icon: {{"icon":"compass","label":"مسیر درست","sub":"آهسته ولی پیوسته"}}
-
-{NARRATION_GUIDE}
 
 قالب خروجی (فقط JSON، بدون توضیح و بدون ```):
 {{"hook":"...","hl":"...","tag":"آموزشی","scenes":[
- {{"layout":"compare","title":"...","say":["جمله اول.","جمله دوم."],"pose":"present","data":{{...}}}},
+ {{"i":1,"layout":"compare","title":"...","pose":"present","keys":[{{"word":"...","icon":"brain"}}],"data":{{...}}}},
  ...
 ]}}
 """
@@ -342,19 +343,24 @@ def _gemini_text(system, user, temperature, want_json):
         "contents": [{"role": "user", "parts": [{"text": user}]}],
         "generationConfig": gen,
     }).encode()
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_TEXT_MODEL}:generateContent"
-    try:
-        req = urllib.request.Request(url, data=payload, headers={
-            "Content-Type": "application/json", "x-goog-api-key": GEMINI_KEY, "User-Agent": UA})
-        with urllib.request.urlopen(req, timeout=120) as response:
-            data = json.loads(response.read().decode("utf-8"))
-        parts = data["candidates"][0]["content"]["parts"]
-        text = "".join(p.get("text", "") for p in parts).strip()
-        return text or None
-    except urllib.error.HTTPError as exc:
-        print("Gemini text failed: HTTP", exc.code)
-    except Exception as exc:
-        print("Gemini text failed:", type(exc).__name__)
+    models = [m for m in dict.fromkeys([GEMINI_TEXT_MODEL, "gemini-flash-latest", "gemini-2.5-flash", "gemini-2.0-flash"]) if m]
+    for model in models:
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+        try:
+            req = urllib.request.Request(url, data=payload, headers={
+                "Content-Type": "application/json", "x-goog-api-key": GEMINI_KEY, "User-Agent": UA})
+            with urllib.request.urlopen(req, timeout=120) as response:
+                data = json.loads(response.read().decode("utf-8"))
+            parts = data["candidates"][0]["content"]["parts"]
+            text = "".join(p.get("text", "") for p in parts).strip()
+            if text:
+                return text
+        except urllib.error.HTTPError as exc:
+            print(f"Gemini text failed ({model}): HTTP {exc.code}", exc.read().decode("utf-8", "replace")[:200])
+            if exc.code == 429:
+                break
+        except Exception as exc:
+            print(f"Gemini text failed ({model}):", type(exc).__name__)
     return None
 
 
@@ -447,42 +453,37 @@ def parse_json(raw):
         return None
 
 
-def story_ok(raw, source_text):
-    """Validate the director's storyboard: usable scenes, whole text kept, no invented numbers."""
-    try:
-        story = normalize_story(raw)
-    except Exception as exc:
-        print("Storyboard rejected:", type(exc).__name__, str(exc)[:120])
-        return False
-    narration = story_text(story)
-    src_words = words(source_text)
-    if src_words >= 20 and words(narration) < src_words * 0.88:
-        print(f"Storyboard rejected: narration too short ({words(narration)}/{src_words} words).")
-        return False
-    if words(narration) > src_words * 1.25 + 8:
-        print("Storyboard rejected: narration grew.")
-        return False
-    allowed = digits(source_text)
-    used = digits(narration)
-    for sc in story["scenes"][1:-1]:
-        used |= digits(json.dumps(sc["d"], ensure_ascii=False))
-    if not used.issubset(allowed | {"1", "2", "3", "4", "5"}):
-        print("Storyboard rejected: invented numbers", sorted(used - allowed))
-        return False
-    return True
+def scene_prompt(groups, hook):
+    lines = [f"هوک: {hook}" if hook else "هوک: (ندارد؛ خودت بساز)", "", "صحنه‌ها:"]
+    for k, g in enumerate(groups, start=1):
+        lines.append(f"{k}. " + " ".join(g))
+    return "\n".join(lines)
 
 
 def direct(text, author_hook=""):
-    """Text -> storyboard dict (AI director with two tries, local director as last resort)."""
-    for attempt, temp in enumerate((0.35, 0.15)):
-        raw = parse_json(llm(DIRECTOR_PROMPT, "متن نویسنده:\n" + text, temp, want_json=True))
-        if raw and story_ok(raw, text):
-            if author_hook:
-                raw["hook"] = author_hook
-            return raw
-        print(f"Director attempt {attempt + 1} failed.")
-    print("Using the local rule-based director.")
-    return heuristic_story(text, author_hook)
+    """Text -> (storyboard dict, AI scenes used, total scenes).
+    The scenes and their sentences are cut by code (nothing can be lost); the AI only designs the picture of each
+    scene. A scene without a valid AI plan gets the local director."""
+    groups = split_scenes(text)
+    if not groups:
+        raise ValueError("no scenes")
+    plan = None
+    for temp in (0.35, 0.15):
+        plan = parse_json(llm(DIRECTOR_PROMPT, scene_prompt(groups, author_hook), temp, want_json=True))
+        if plan and plan.get("scenes"):
+            break
+        print("Director returned nothing usable.")
+        plan = None
+    hook = author_hook or strip_marks(str((plan or {}).get("hook") or "")).strip()
+    hl = str((plan or {}).get("hl") or "")
+    if not hook:                                   # no hook anywhere: first sentence, spoken once
+        first = groups[0][0]
+        hook = clip(re.split(r"[.؟?!]", first)[0], 80)
+        if len(groups[0]) > 1:
+            groups[0] = groups[0][1:]
+    story, used = build_story(groups, plan, hook, hl, str((plan or {}).get("tag") or ""))
+    print(f"Director: {used}/{len(groups)} scenes use the AI plan.")
+    return story, used, len(groups)
 
 
 # =========================================================
@@ -566,8 +567,9 @@ def on_text(message, update_id):
         print("Text editing error:", type(exc).__name__)
         edited = body
 
+    used = total = 0
     try:
-        story = direct(edited, author_hook)
+        story, used, total = direct(edited, author_hook)
     except Exception as exc:
         print("Director error:", type(exc).__name__, str(exc)[:200])
         story = heuristic_story(edited, author_hook)
@@ -577,6 +579,9 @@ def on_text(message, update_id):
     except Exception:
         say("نتونستم متن رو به صحنه تبدیل کنم. لطفاً متن رو دوباره (کمی ساده‌تر) بفرست.", **reply_to)
         return 0
+
+    if total and used < total:
+        say(f"ℹ️ طراحی هوشمند برای {total - used} صحنه از {total} صحنه در دسترس نبود؛ برای اون‌ها چیدمان ساده استفاده شد.")
 
     story["source"] = text
     save_job(update_id, story)
