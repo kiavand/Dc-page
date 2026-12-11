@@ -1,4 +1,4 @@
-"""Persian explainer-Reel builder v7 - "Mr. Estemrar's Wolf" (black stage, white line-art scenes).
+"""Persian explainer-Reel builder v8 - "Mr. Estemrar's Case Files" (the wolf agent, dark-gold dossier look).
 
 Look (copied from the reference video): pure black stage, one dashed ground line, a small white pill title per
 scene, minimal white line-art diagrams (compare cards, check-lists, big counters, growth graphs, stairs, bars,
@@ -81,7 +81,12 @@ BRAND_NAME = "آقای استمرار"
 SLOGAN = "با آقای استمرار، انگیزه بساز"
 CTA_ITEMS = (("user_plus", "فالو کن"), ("bookmark", "ذخیره کن"), ("send", "برای دوستت بفرست"))
 CTA_SPEECH = "اگه به دردت خورد، ذخیره کن و برای دوستت بفرست."
-TEASER = "تا آخر ببین"
+TEASER = "پرونده رو باز کن"
+FILE_NAME = "پرونده‌ی استمرار"          # case-file identity: every reel is a numbered file
+SECRET_LINE = "شسس… یه راز بهت بگم"        # whispered opener of every hook (the wolf puts a finger on his lips)
+STAMP_TEXT = "فاش شد"                     # the red stamp that lands on the key reveal of the reel
+LESSON_LABEL = "درس امروز"
+ASK_DEFAULT = "نظرت چیه؟ توی کامنت بنویس."
 
 FONT_LINK = ('<link rel="preconnect" href="https://fonts.googleapis.com">'
              '<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>'
@@ -778,7 +783,8 @@ def make_sfx(events, total, path):
         t, kind = ev[0], ev[1]
         gain = ev[2] if len(ev) > 2 else 1.0
         snd = [v * gain for v in {"impact": lambda: _impact(rnd), "whoosh": lambda: _whoosh(rnd),
-                                  "pop": lambda: _pop(rnd), "ding": _ding}[kind]()]
+                                  "pop": lambda: _pop(rnd), "ding": _ding,
+                                  "paper": lambda: _paper(rnd), "stamp": lambda: _stamp(rnd)}[kind]()]
         start = max(int(t * SR), 0)
         for i, v in enumerate(snd):
             if start + i >= len(buf):
@@ -3090,47 +3096,61 @@ def assign_unique_icon_kinds(items, reserved=(), recent=None):
 
 # ------------------------------------------------------------------ stage runtime (CSS + JS, deterministic seek)
 STAGE_CSS = """
-html,body{margin:0;width:__W__px;height:__H__px;overflow:hidden;background:#000}
-body{font-family:__FONT__;__RENDER__color:#fff;position:relative;direction:rtl}
-.bgglow{position:absolute;inset:0;background:radial-gradient(900px 700px at 50% 62%,rgba(255,255,255,.055),rgba(0,0,0,0) 70%)}
+:root{--ink:#f5efe2;--gold:#d9b25a;--gold2:#f3d98b;--red:#d9482f;--bg:#0d0b08}
+html,body{margin:0;width:__W__px;height:__H__px;overflow:hidden;background:var(--bg)}
+body{font-family:__FONT__;__RENDER__color:var(--ink);position:relative;direction:rtl}
+.bgglow{position:absolute;inset:0;background:radial-gradient(1000px 820px at 50% 58%,rgba(217,178,90,.085),rgba(0,0,0,0) 70%),
+ radial-gradient(1500px 1500px at 50% 48%,rgba(0,0,0,0) 52%,rgba(0,0,0,.6) 100%)}
+.grain{position:absolute;inset:0;opacity:.075;mix-blend-mode:screen;
+ background-image:url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='240' height='240'><filter id='n'><feTurbulence type='fractalNoise' baseFrequency='.85' numOctaves='2' stitchTiles='stitch'/></filter><rect width='100%' height='100%' filter='url(%23n)'/></svg>")}
 .el{position:absolute;left:0;top:0;width:0;height:0;visibility:hidden}
 .c,.cb,.ct{position:absolute;left:0;display:flex;align-items:center;justify-content:center;white-space:nowrap}
 .c{top:0;transform:translate(-50%,-50%)}.cb{top:0;transform:translate(-50%,-100%)}.ct{top:0;transform:translate(-50%,0)}
-.pill{background:#fff;color:#0b0b0b;font-weight:800;border-radius:999px;padding:14px 46px;font-size:52px;line-height:1.4;
- box-shadow:0 0 44px rgba(255,255,255,.16)}
-.pill.sm{font-size:38px;padding:9px 32px}.pill.xs{font-size:34px;padding:7px 26px}
-.pill.ol{background:#000;color:#fff;border:3px solid #fff;box-shadow:none}
-.tag{border:2.5px solid rgba(255,255,255,.9);border-radius:16px;padding:6px 22px;font-size:34px;font-weight:700;background:#000;line-height:1.4}
+.pill{background:linear-gradient(180deg,#f4ebd8,#e5d7b8);color:#16120b;font-weight:800;border-radius:12px;padding:12px 40px 8px;font-size:50px;
+ line-height:1.4;border-bottom:5px solid var(--gold);box-shadow:0 10px 36px rgba(0,0,0,.55),0 0 44px rgba(217,178,90,.16);display:flex;align-items:center}
+.pill.sm{font-size:38px;padding:8px 28px 5px;border-bottom-width:4px}.pill.xs{font-size:34px;padding:6px 24px 3px;border-bottom-width:3px}
+.pill.ol{background:rgba(16,12,8,.92);color:var(--ink);border:2px solid var(--gold);box-shadow:none}
+.pill .no{background:#16120b;color:var(--gold2);border-radius:9px;padding:0 14px;margin-inline-start:20px;font-size:.62em;line-height:1.55;font-weight:700}
+.tag{border:2px solid var(--gold);border-radius:12px;padding:6px 22px;font-size:34px;font-weight:700;background:var(--bg);color:var(--ink);line-height:1.4}
 .txt{font-weight:700;font-size:44px;line-height:1.45;text-align:center}
 .dim{opacity:.38}
 .brand{position:absolute;left:0;width:__W__px;top:__BRANDY__px;display:flex;justify-content:center;align-items:center;gap:20px;
- font-size:30px;font-weight:600;color:rgba(255,255,255,.55);letter-spacing:.4px;direction:rtl}
-.brand .sep{opacity:.5;font-weight:400}.brand .en{direction:ltr;font-weight:500;letter-spacing:1.2px}
+ font-size:30px;font-weight:600;color:rgba(243,217,139,.62);letter-spacing:.4px;direction:rtl}
+.brand .sep{opacity:.5;font-weight:400}.brand .en{direction:ltr;font-weight:500;letter-spacing:1.4px}
 .wd{white-space:nowrap}
 .w{display:inline-block;opacity:0;will-change:transform,opacity,filter}
-.w.hl{background:linear-gradient(#fff,#fff) no-repeat 100% 50%;background-size:0% 100%;border-radius:20px;padding:0 20px;color:#fff}
-.ring{border:3px solid #fff;border-radius:50%;box-sizing:border-box}
-
-.big{font-weight:900;font-size:176px;line-height:1.1;letter-spacing:-2px;text-shadow:0 0 50px rgba(255,255,255,.25)}
-.val{font-weight:900;font-size:76px;line-height:1.2;text-shadow:0 0 34px rgba(255,255,255,.22)}
-.box{border:3.5px solid #fff;border-radius:30px;background:rgba(255,255,255,.035);box-sizing:border-box}
+.w.hl{background:linear-gradient(180deg,#f6e19a,#d9b25a) no-repeat 100% 50%;background-size:0% 100%;border-radius:18px;padding:0 20px;color:var(--ink)}
+.ring{border:3px solid var(--gold);border-radius:50%;box-sizing:border-box}
+.big{font-weight:900;font-size:176px;line-height:1.1;letter-spacing:-2px;color:var(--gold2);text-shadow:0 0 60px rgba(217,178,90,.35)}
+.val{font-weight:900;font-size:76px;line-height:1.2;color:var(--gold2);text-shadow:0 0 36px rgba(217,178,90,.28)}
+.box{position:relative;box-sizing:border-box;border:1.5px solid rgba(217,178,90,.32);border-radius:6px;background-color:rgba(245,239,226,.035);
+ background-image:linear-gradient(#d9b25a,#d9b25a),linear-gradient(#d9b25a,#d9b25a),linear-gradient(#d9b25a,#d9b25a),linear-gradient(#d9b25a,#d9b25a),
+ linear-gradient(#d9b25a,#d9b25a),linear-gradient(#d9b25a,#d9b25a),linear-gradient(#d9b25a,#d9b25a),linear-gradient(#d9b25a,#d9b25a);
+ background-repeat:no-repeat;background-position:0 0,0 0,100% 0,100% 0,0 100%,0 100%,100% 100%,100% 100%;
+ background-size:38px 4px,4px 38px,38px 4px,4px 38px,38px 4px,4px 38px,38px 4px,4px 38px}
+.bar{box-sizing:border-box;border:2px solid rgba(217,178,90,.9);background:rgba(245,239,226,.07)}
 .quote{font-weight:800;font-size:66px;line-height:1.55;text-align:center;white-space:normal;width:800px}
-.badge{border:4px solid #fff;border-radius:50%;display:flex;align-items:center;justify-content:center;box-sizing:border-box;
- background:radial-gradient(circle,rgba(255,255,255,.12),rgba(255,255,255,.02) 70%);box-shadow:0 0 60px rgba(255,255,255,.14)}
+.badge{border:3.5px solid var(--gold);border-radius:50%;display:flex;align-items:center;justify-content:center;box-sizing:border-box;
+ background:radial-gradient(circle,rgba(217,178,90,.16),rgba(217,178,90,.03) 70%);box-shadow:0 0 60px rgba(217,178,90,.16)}
 .badge.sq{border-radius:34px}
-.ico{fill:none;stroke:#fff;stroke-width:5;stroke-linecap:round;stroke-linejoin:round;overflow:visible}
-.ico .f{fill:rgba(255,255,255,.12)}.ico .d{stroke:rgba(255,255,255,.72);stroke-width:3.2}.ico .s{fill:#fff;stroke:none}
+.ico{fill:none;stroke:var(--ink);stroke-width:5;stroke-linecap:round;stroke-linejoin:round;overflow:visible}
+.ico .f{fill:rgba(217,178,90,.17)}.ico .d{stroke:var(--gold);stroke-width:3.4}.ico .s{fill:var(--gold2);stroke:none}
 svg.full{position:absolute;left:0;top:0;width:__W__px;height:__H__px;overflow:visible}
-.st{fill:none;stroke:#fff;stroke-width:4;stroke-linecap:round;stroke-linejoin:round}
+.st{fill:none;stroke:var(--ink);stroke-width:4;stroke-linecap:round;stroke-linejoin:round}
 .dr{stroke-dasharray:1;stroke-dashoffset:1}
-.dot{fill:none;stroke:rgba(255,255,255,.75);stroke-width:4;stroke-linecap:round;stroke-dasharray:1 15}
-.ground{position:absolute;left:60px;width:960px;top:__G__px;height:0;border-top:3px dashed rgba(255,255,255,.55)}
+.dot{fill:none;stroke:rgba(243,217,139,.8);stroke-width:4;stroke-linecap:round;stroke-dasharray:1 15}
+.ground{position:absolute;left:40px;width:1000px;top:__G__px;height:96px;border-top:2.5px solid rgba(217,178,90,.9);
+ background:linear-gradient(180deg,rgba(217,178,90,.13),rgba(217,178,90,0));
+ -webkit-mask-image:linear-gradient(90deg,transparent,#000 12%,#000 88%,transparent);mask-image:linear-gradient(90deg,transparent,#000 12%,#000 88%,transparent)}
 #wolf{position:absolute;left:0;top:__G__px;width:0;height:0}
 #wolf .glow{position:absolute;left:-__GHW__px;top:-__GT__px;width:__GW__px;height:__GH__px;
- background:radial-gradient(ellipse at 50% 55%,rgba(255,255,255,.17),rgba(255,255,255,0) 68%)}
+ background:radial-gradient(ellipse at 50% 55%,rgba(243,217,139,.2),rgba(243,217,139,0) 68%)}
 .zone{position:absolute;left:0;top:0;width:__W__px;height:__H__px;transform-origin:540px __ZOY__px;transform:scale(__ZS__)}
 #wolf .m{position:absolute;left:0;top:0;width:0;height:0}
 #wolf img{position:absolute;left:0;bottom:-6px;transform:translateX(-50%);visibility:hidden}
+.stamp{color:var(--red);border:8px double var(--red);border-radius:18px;padding:4px 40px 0;font-size:92px;font-weight:900;letter-spacing:1px;
+ transform:rotate(-11deg);opacity:.93;background:rgba(13,11,8,.35);text-shadow:0 0 1px var(--red)}
+.eyebrow{font-weight:700;font-size:46px;color:var(--gold2);letter-spacing:.6px}
 .sub{position:absolute;left:90px;right:90px;top:__SUBY__px;text-align:center;font-size:44px;font-weight:700;line-height:1.5;
  text-shadow:0 2px 14px #000,0 0 6px #000}
 """
@@ -3147,6 +3167,7 @@ const subs=[...document.querySelectorAll('.sub')];
 const zone=document.querySelector('.zone');
 const DUR=__DUR__, EXIT=DUR-__EXIT__, GLIDE=.38, CAM=__CAM__;
 const WOLF=__WOLF__;   // {x0,x1,pop0}
+const SHAKES=__SHAKES__;
 const SHAPES='.ico path,.ico circle,.ico rect,.ico line,.ico polyline,.ico ellipse,.ico polygon';
 els.forEach(e=>{
   if(e.dataset.a==='words'){e._w=[...e.querySelectorAll('.w')];e._wt=JSON.parse(e.dataset.wt);}
@@ -3179,7 +3200,7 @@ function seek(t){
           w.style.transform='translateY('+((1-eq)*44).toFixed(1)+'px) scale('+(.82+.18*B(q)).toFixed(3)+')';
           w.style.filter=q<1?'blur('+((1-eq)*9).toFixed(1)+'px)':'none';
           if(w.classList.contains('hl')){const h=E(CL((t-e._wt[i]-.12)/.38));
-            w.style.backgroundSize=(h*100).toFixed(1)+'% 100%';w.style.color=h>.55?'#000':'#fff';}
+            w.style.backgroundSize=(h*100).toFixed(1)+'% 100%';w.style.color=h>.55?'#16120b':'#f5efe2';}
           sig+=eq.toFixed(2);});
       }
       else if(a==='draw'){e.querySelectorAll('.dr').forEach(x=>{const dt=+x.dataset.dt||0,dd=+x.dataset.dd||d;
@@ -3201,7 +3222,9 @@ function seek(t){
     sig+=op.toFixed(3)+tf+'|'+(e.dataset.cnt?e.textContent:'');
   }
   // camera push on the diagram area
-  const zs=1+CAM*t/DUR;zone.style.transform='scale('+zs.toFixed(5)+')';sig+=zs.toFixed(4);
+  const zs=1+CAM*t/DUR;let jx=0,jy=0;
+  SHAKES.forEach(ts=>{const sq=(t-ts)/.38;if(sq>0&&sq<1){jx+=Math.sin(sq*46)*10*(1-sq);jy+=Math.cos(sq*38)*7*(1-sq);}});
+  zone.style.transform='translate('+jx.toFixed(2)+'px,'+jy.toFixed(2)+'px) scale('+zs.toFixed(5)+')';sig+=zs.toFixed(4)+jx.toFixed(1);
   // wolf: glide to its spot, breathe (12 fps), pop on every new pose
   const gp=E(CL(t/GLIDE)),x=WOLF.x0+(WOLF.x1-WOLF.x0)*gp,q=Math.floor(t*12)/12;
   const bob=Math.sin(q*2*Math.PI/2.4),sway=Math.sin(q*2*Math.PI/3.3);
@@ -3223,6 +3246,35 @@ seek(0);
 """
 
 
+# ------------------------------------------------------------------ two extra sound effects of the "case file" identity
+def _paper(rnd, dur=0.30, vol=0.30):
+    """A paper / file slide: soft, dark, band-limited noise with a tiny click at the start."""
+    n = int(dur * SR)
+    out, lp, hp = [0.0] * n, 0.0, 0.0
+    a = 1 - math.exp(-2 * math.pi * 2400 / SR)
+    for i in range(n):
+        x = i / n
+        lp += a * (rnd.uniform(-1, 1) - lp)
+        hp += 0.02 * (lp - hp)
+        out[i] = (lp - hp) * (math.sin(math.pi * x) ** 1.5) * vol * 2.6 * (1 - 0.5 * x)
+    for i in range(min(int(0.006 * SR), n)):
+        out[i] += rnd.uniform(-1, 1) * 0.25
+    return out
+
+
+def _stamp(rnd, vol=0.8):
+    """A rubber stamp hitting a desk: short, dry thud + a little paper noise."""
+    n = int(0.55 * SR)
+    out, lp = [0.0] * n, 0.0
+    for i in range(n):
+        t = i / SR
+        lp += 0.12 * (rnd.uniform(-1, 1) - lp)
+        out[i] = (math.sin(2 * math.pi * 88 * t) * math.exp(-t * 16) * 1.0
+                  + math.sin(2 * math.pi * 190 * t) * math.exp(-t * 28) * 0.45
+                  + lp * math.exp(-t * 55) * 0.9) * vol
+    return out
+
+
 # ------------------------------------------------------------------ wolf poses
 # 16 stickers (assets/wolf/wolf_01..16.png, in the order of the sheet) -> pose names the director can use.
 POSE_ORDER = ["wave", "thumbs", "present", "think", "celebrate", "watch", "panic", "secret",
@@ -3234,7 +3286,7 @@ POSE_ALIAS = {"hello": "wave", "greet": "wave", "ok": "thumbs", "approve": "thum
               "advice": "tip", "doubt": "skeptic", "heart": "love", "thanks": "love"}
 POSE_FALLBACK = {"love": ("thumbs", "laugh"), "skeptic": ("smug", "think"), "celebrate": ("laugh", "idea", "thumbs"),
                  "panic": ("shock",), "shock": ("panic",), "secret": ("tip", "smug"), "coffee": ("smug", "thumbs")}
-LAYOUT_POSE = {"hook": "wave", "outro": "love", "compare": "present", "checklist": "smug", "bigstat": "shock",
+LAYOUT_POSE = {"hook": "secret", "outro": "love", "compare": "present", "checklist": "smug", "bigstat": "shock",
                "graph": "present", "steps": "tip", "bars": "present", "quote": "idea", "crowd": "skeptic",
                "timeline": "watch", "loop": "think", "icon": "tip"}
 LAYOUT_WOLF_X = {"hook": 540, "outro": 540, "compare": 540, "checklist": 200, "bigstat": 200, "graph": 190,
@@ -3301,7 +3353,7 @@ def mark_svg(kind, size=54):
         body = "<path d='M16 62 L44 90 L98 30' />"
     else:
         body = "<path d='M26 26 L94 94 M94 26 L26 94' />"
-    return (f"<svg width='{size}' height='{size}' viewBox='0 0 120 120' style='fill:none;stroke:#fff;stroke-width:13;"
+    return (f"<svg width='{size}' height='{size}' viewBox='0 0 120 120' style='fill:none;stroke:{'#f3d98b' if kind == 'check' else '#e0634a'};stroke-width:13;"
             f"stroke-linecap:round;stroke-linejoin:round'>{body}</svg>")
 
 
@@ -3358,7 +3410,7 @@ class Stage:
     def __init__(self, beats, dur, narr=None):
         self.beats, self.dur = beats or [0.0], dur
         self.narr = narr or []            # [(normalized sentence, start s, speech end s)]
-        self.zone, self.fixed, self.sfx = [], [], []
+        self.zone, self.fixed, self.sfx, self.shakes = [], [], [], []
 
     @property
     def items(self):
@@ -3414,9 +3466,19 @@ class Stage:
             self.sfx.append((t0, sfx))
         return t0
 
-    def title(self, text):
+    def title(self, text, no=None):
+        """The scene label: a cream 'file tab' with the page number, slightly tilted like paper on a desk."""
         if text:
-            self.add(pill(text), 540, TITLE_Y, 0, 0.04, "flip", 0.55, fixed=True)
+            tilt = (-1.4, 1.1, -0.8, 1.3)[int(re.sub(r"\D", "", str(no or "0").translate(_TO_EN)) or 0) % 4]
+            num = f"<span class='no'>{esc(no)}</span>" if no else ""
+            self.add(f"<div class='pill fit' data-maxw='920' style='transform:rotate({tilt}deg)'>{num}<span>{esc(text)}</span></div>",
+                     540, TITLE_Y, 0, 0.04, "flip", 0.55, fixed=True)
+
+    def stamp(self, x, y, t, text=None):
+        """The red 'REVEALED' rubber stamp: slams down, shakes the camera, hits with a thud."""
+        self.add(f"<div class='stamp'>{esc(text or STAMP_TEXT)}</div>", x, y, float(t), 0.0, "stamp", 0.34, sfx=None, fixed=True)
+        self.sfx.append((float(t), "stamp"))
+        self.shakes.append(round(float(t), 3))
 
 
 def words_el(S, text, hl_words, x, y, style, max_chars, base=0.1, fixed=False):
@@ -3491,30 +3553,50 @@ def beat_of(i, n_items, n_beats):
 # ------------------------------------------------------------------ layouts
 # Every layout: L_xxx(S, d, ctx) draws into the Stage and returns nothing. d = scene data (already normalized).
 def L_hook(S, d, ctx):
+    """Opening of the case file: serial tab, a whispered 'secret' line, then the hook word by word."""
+    no = d.get("no", "")
+    S.add(f"<div class='pill ol xs'>{esc(FILE_NAME)}<span class='no'>{esc(no)}</span></div>" if no
+          else f"<div class='pill ol xs'>{esc(FILE_NAME)}</div>", 540, 250, 0, 0.0, "flip", 0.55, sfx=None, fixed=True)
+    S.add(f"<div class='eyebrow'>{esc(SECRET_LINE)}</div>", 540, 450, 0, 0.35, "rise", 0.6, sfx=None, fixed=True)
     text = d.get("text", "")
     clean = fix_persian(strip_marks(text))
-    lines_n = len(wrap_words(clean, 15)[:4]) or 1
+    lines = wrap_words(clean, 15)[:4] or [""]
     hl = fix_persian(strip_marks(d.get("hl", "")))
     if not hl:
         words = [w for w in re.split(r"\s+", clean) if len(re.sub(r"[^\w]", "", w)) >= 4]
         hl = max(words, key=len) if words else ""
-    fs = 118 if max(len(l) for l in wrap_words(clean, 15)[:4] or [""]) <= 12 else 104
-    words_el(S, clean, [hl], 540, 760 - (lines_n - 1) * 8, f"font-weight:900;font-size:{fs}px;line-height:1.42;text-align:center",
-             15, base=0.05, fixed=True)
-    S.add(f"<div class='pill ol sm'>{esc(TEASER)} &#8595;</div>", 540, 1110, len(S.beats) - 1 if len(S.beats) > 1 else 0,
-          1.1 if len(S.beats) == 1 else 0.2, "flip", 0.5, fixed=True)
+    fs = 118 if max(len(l) for l in lines) <= 12 else 104
+    words_el(S, clean, [hl], 540, 790 - (len(lines) - 1) * 8, f"font-weight:900;font-size:{fs}px;line-height:1.42;text-align:center",
+             15, base=0.45, fixed=True)
+    S.add(f"<div class='pill ol sm'>{esc(TEASER)} &#8595;</div>", 540, 1120, len(S.beats) - 1 if len(S.beats) > 1 else 0,
+          1.2 if len(S.beats) == 1 else 0.2, "flip", 0.5, fixed=True)
 
 
 def L_outro(S, d, ctx):
-    words_el(S, d.get("text") or SLOGAN, ["استمرار"], 540, 600, "font-weight:800;font-size:84px;line-height:1.5;text-align:center",
-             16, base=0.1, fixed=True)
+    """Closing page of the file: the lesson of the day, a question for the comments, and the calls to action."""
+    lesson = d.get("lesson")
+    if lesson:
+        S.add(f"<div class='pill ol sm'>{esc(LESSON_LABEL)}</div>", 540, 400, 0, 0.0, "flip", 0.5, sfx=None, fixed=True)
+        clean = fix_persian(strip_marks(lesson))
+        lines = wrap_words(clean, 24)[:3]
+        h = 70 + 86 * len(lines)
+        S.add(f"<div class='box' style='width:900px;height:{h}px'></div>", 540, 480 + h // 2, 0, 0.1, "fade", 0.5, sfx=None, fixed=True)
+        words_el(S, clean, [], 540, 480 + h // 2, "font-weight:800;font-size:54px;line-height:1.55;text-align:center", 24, base=0.3, fixed=True)
+        ask_y = 480 + h + 80
+    else:
+        words_el(S, d.get("text") or SLOGAN, ["استمرار"], 540, 600, "font-weight:800;font-size:84px;line-height:1.5;text-align:center",
+                 16, base=0.1, fixed=True)
+        ask_y = 800
+    if d.get("question"):
+        S.add(f"<div class='eyebrow' style='font-size:42px'>{esc(d['question'])}</div>", 540, ask_y, 0, 1.1, "rise", 0.55, sfx=None, fixed=True)
+        ask_y += 70
     for i, (kind, label) in enumerate(CTA_ITEMS):
-        S.add(f"<div class='pill ol' style='gap:20px;font-size:48px'>{wicon(kind, 58)}<span>{esc(label)}</span></div>",
-              540, 820 + i * 125, 0, 0.9 + 0.35 * i, "flip", 0.5, sfx="pop", fixed=True)
+        S.add(f"<div class='pill ol' style='gap:18px;font-size:40px'>{wicon(kind, 50)}<span>{esc(label)}</span></div>",
+              540, ask_y + 56 + i * 84, 0, 1.6 + 0.35 * i, "flip", 0.5, sfx="pop", fixed=True)
 
 
 def L_compare(S, d, ctx):
-    S.title(d["title"])
+    S.title(d["title"], d.get("_no"))
     items = d["items"][:3]
     n = len(items)
     xs = {1: [540], 2: [320, 760], 3: [190, 540, 890]}[n]
@@ -3531,7 +3613,7 @@ def L_compare(S, d, ctx):
 
 
 def L_checklist(S, d, ctx):
-    S.title(d["title"])
+    S.title(d["title"], d.get("_no"))
     rows = d["rows"][:5]
     n = len(rows)
     h = 120 * n + 80
@@ -3553,7 +3635,7 @@ def L_checklist(S, d, ctx):
 
 
 def L_bigstat(S, d, ctx):
-    S.title(d["title"])
+    S.title(d["title"], d.get("_no"))
     if d.get("icon"):
         S.add(badge(d["icon"], 200), 540, 640, 0, 0.1, "stamp", 0.55, ink=True, fl=True)
     vh, counts = value_html(d["value"], "big")
@@ -3574,7 +3656,7 @@ def _curve(kind):
 
 
 def L_graph(S, d, ctx):
-    S.title(d["title"])
+    S.title(d["title"], d.get("_no"))
     kind = d.get("curve", "up")
     ctrl = _curve(kind)
     S.svg(path_el("M200 560 V1130 H960", 0.0, 0.7), 0, 0.1, "draw", 0.8)
@@ -3598,7 +3680,7 @@ def L_graph(S, d, ctx):
         keys.append([round(t_start + dd * u, 3), round(p[0], 1), round(p[1], 1), round(ang, 1)])
     rocket = kind in ("up", "wave")
     marker = (wicon("rocket", 120) if rocket
-              else "<div style='width:34px;height:34px;border-radius:50%;background:#fff;box-shadow:0 0 30px #fff'></div>")
+              else "<div style='width:34px;height:34px;border-radius:50%;background:#f3d98b;box-shadow:0 0 30px #d9b25a'></div>")
     S.items.append(f"<div class='el' data-t='{t_start}' data-d='0.3' data-a='move' data-k='{json.dumps(keys)}'>"
                    f"<div class='c'>{marker}</div></div>")
     S.sfx.append((t_start, "whoosh"))
@@ -3616,7 +3698,7 @@ def L_graph(S, d, ctx):
 
 
 def L_steps(S, d, ctx):
-    S.title(d["title"])
+    S.title(d["title"], d.get("_no"))
     items = d["steps"][:5]
     n = len(items)
     sw = 800 // n
@@ -3627,8 +3709,8 @@ def L_steps(S, d, ctx):
         b = S.tb(text, i, n)
         h = hstep * (i + 1) + 80
         x = x0 + i * sw + sw // 2
-        S.add(f"<div class='box' style='width:{sw - 10}px;height:{h}px;border-radius:22px 22px 0 0;display:flex;align-items:flex-end;"
-              f"justify-content:center;font-size:84px;font-weight:900;color:rgba(255,255,255,.35)'>{fix_persian(str(i + 1))}</div>",
+        S.add(f"<div class='bar' style='width:{sw - 10}px;height:{h}px;border-radius:22px 22px 0 0;display:flex;align-items:flex-end;"
+              f"justify-content:center;font-size:84px;font-weight:900;color:rgba(217,178,90,.45)'>{fix_persian(str(i + 1))}</div>",
               x, base, b, 0.0, "grow", 0.5, anchor="b", sfx="pop")
         S.add(pill(text, "xs"), x, base - h - 46, b, 0.25, "rise", 0.4, sfx=None)
     fx = x0 + (n - 1) * sw + sw // 2
@@ -3636,7 +3718,7 @@ def L_steps(S, d, ctx):
 
 
 def L_bars(S, d, ctx):
-    S.title(d["title"])
+    S.title(d["title"], d.get("_no"))
     bars = d["bars"][:4]
     n = len(bars)
     vmax = max([b["value"] for b in bars] + [1e-9])
@@ -3648,8 +3730,8 @@ def L_bars(S, d, ctx):
         b = S.tb(br["label"], i, n)
         x = 540 - total // 2 + bw // 2 + i * (bw + gap)
         h = max(70, int(480 * br["value"] / vmax)) if vmax > 0 else 70
-        fill = "background:#fff" if br.get("hot") else "background:rgba(255,255,255,.07)"
-        S.add(f"<div class='box' style='width:{bw}px;height:{h}px;border-radius:26px 26px 0 0;{fill}'></div>",
+        fill = "background:linear-gradient(180deg,#f6e19a,#d9b25a)" if br.get("hot") else ""
+        S.add(f"<div class='bar' style='width:{bw}px;height:{h}px;border-radius:26px 26px 0 0;{fill}'></div>",
               x, base, b, 0.0, "grow", 0.7, anchor="b", sfx="pop")
         if br.get("text"):
             vh, counts = value_html(br["text"], "val")
@@ -3659,7 +3741,7 @@ def L_bars(S, d, ctx):
 
 
 def L_quote(S, d, ctx):
-    S.title(d["title"])
+    S.title(d["title"], d.get("_no"))
     if d.get("icon"):
         S.add(wicon(d["icon"], 150), 540, 560, 0, 0.1, "stamp", 0.55, ink=True, fl=True)
     clean = fix_persian(strip_marks(d["text"]))
@@ -3676,13 +3758,13 @@ def L_quote(S, d, ctx):
 
 def _person(scale=1.0, hero=False):
     s = scale
-    return (f"<svg width='{int(130 * s)}' height='{int(210 * s)}' viewBox='0 0 130 210' style='fill:rgba(255,255,255,{'.95' if hero else '.18'});"
-            f"stroke:#fff;stroke-width:5;stroke-linejoin:round'><circle cx='65' cy='34' r='28'/>"
+    return (f"<svg width='{int(130 * s)}' height='{int(210 * s)}' viewBox='0 0 130 210' style='fill:{'rgba(217,178,90,.95)' if hero else 'rgba(245,239,226,.14)'};"
+            f"stroke:#f5efe2;stroke-width:5;stroke-linejoin:round'><circle cx='65' cy='34' r='28'/>"
             f"<path d='M12 205 V120 Q12 80 50 76 H80 Q118 80 118 120 V205 Z'/></svg>")
 
 
 def L_crowd(S, d, ctx):
-    S.title(d["title"])
+    S.title(d["title"], d.get("_no"))
     if d.get("text"):
         lines = wrap_words(fix_persian(strip_marks(d["text"])), 22)[:3]
         h = 80 + 90 * len(lines)
@@ -3704,7 +3786,7 @@ def L_crowd(S, d, ctx):
 
 
 def L_timeline(S, d, ctx):
-    S.title(d["title"])
+    S.title(d["title"], d.get("_no"))
     pts = d["points"][:5]
     n = len(pts)
     xs = [930 - i * (780 // max(n - 1, 1)) for i in range(n)] if n > 1 else [540]
@@ -3721,7 +3803,7 @@ def L_timeline(S, d, ctx):
 
 
 def L_loop(S, d, ctx):
-    S.title(d["title"])
+    S.title(d["title"], d.get("_no"))
     nodes = d["nodes"][:4]
     n = len(nodes)
     cx, cy, R = 540, 820, 275
@@ -3738,12 +3820,12 @@ def L_loop(S, d, ctx):
         t_arc = 0.35
         S.svg(path_el(arc, 0, 0.6), b, t_arc, "draw", 0.7)
         ang_t = math.degrees(a2) + 90
-        tri = f"<polygon points='0,-17 15,13 -15,13' fill='#fff' transform='translate({x2:.0f} {y2:.0f}) rotate({ang_t:.0f})'/>"
+        tri = f"<polygon points='0,-17 15,13 -15,13' fill='#d9b25a' transform='translate({x2:.0f} {y2:.0f}) rotate({ang_t:.0f})'/>"
         S.svg(tri, b, t_arc + 0.5, "fade", 0.2)
 
 
 def L_icon(S, d, ctx):
-    S.title(d["title"])
+    S.title(d["title"], d.get("_no"))
     S.ripple(540, 790, 0, 0.12, 340, fixed=False)
     S.add(badge(d["icon"], 340), 540, 790, 0, 0.12, "stamp", 0.65, sfx="pop", ink=True, fl=True)
     if d.get("label"):
@@ -3918,9 +4000,10 @@ def normalize_story(raw):
         raise ValueError("storyboard has no usable scenes")
     if not hook:
         hook = clip(re.split(r"[.؟?!]", scenes[0]["say"][0])[0], 80)
-    first = {"layout": "hook", "title": "", "say": [hook], "pose": "wave", "poses": [], "d": {"text": hook, "hl": _s(raw.get("hl"), 20)}}
-    last = {"layout": "outro", "title": "", "say": [CTA_SPEECH] if CTA_SPEECH else ["."], "pose": "love", "poses": [],
-            "d": {"text": SLOGAN}}
+    first = {"layout": "hook", "title": "", "say": [hook], "pose": "secret", "poses": [], "keys": [],
+             "d": {"text": hook, "hl": _s(raw.get("hl"), 20)}}
+    last = {"layout": "outro", "title": "", "say": [CTA_SPEECH] if CTA_SPEECH else ["."], "pose": "love", "poses": [], "keys": [],
+            "d": {"text": SLOGAN, "lesson": _s(raw.get("lesson"), 90), "question": _s(raw.get("question"), 60) or ASK_DEFAULT}}
     return {"hook": hook, "tag": _s(raw.get("tag"), 20) or "آموزشی", "scenes": [first] + scenes + [last]}
 
 
@@ -4052,7 +4135,14 @@ def build_story(groups, plan=None, hook="", hl="", tag=""):
             raw = heuristic_scene(g, k - 1, prev)
         prev = raw["layout"]
         scenes.append(raw)
-    return {"hook": hook, "hl": hl, "tag": tag or "آموزشی", "scenes": scenes}, used_ai
+    lesson = _s((plan or {}).get("lesson"), 90)
+    if not lesson and groups:                       # no AI lesson: the closing sentence of the text becomes the lesson
+        last = fix_persian(strip_marks(groups[-1][-1])).strip(" .!؟?")
+        clauses = [c.strip() for c in re.split(r"[،,؛]", last) if c.strip()]
+        pick = clauses[-1] if clauses and len(clauses[-1].split()) >= 4 else last
+        lesson = clip(" ".join(pick.split()[:12]), 90)
+    question = _s((plan or {}).get("question"), 60) or ASK_DEFAULT
+    return {"hook": hook, "hl": hl, "tag": tag or "آموزشی", "lesson": lesson, "question": question, "scenes": scenes}, used_ai
 
 
 def heuristic_story(text, hook=""):
@@ -4174,10 +4264,14 @@ def auto_poses(sc, n_beats):
     return out
 
 
-def scene_page(i, sc, beats, dur, prev, wolf_files, pose_dims, font_head, font_css, sub_texts, narr):
+def scene_page(i, sc, beats, dur, prev, wolf_files, pose_dims, font_head, font_css, sub_texts, narr, meta=None):
     """HTML of one scene + its sound events. prev = (last pose, last wolf x) of the previous scene or None."""
+    meta = meta or {}
     S = Stage(beats, dur, narr)
-    LAYOUTS[sc["layout"]](S, dict(sc["d"], title=sc.get("title", ""), keys=sc.get("keys", [])), None)
+    LAYOUTS[sc["layout"]](S, dict(sc["d"], title=sc.get("title", ""), keys=sc.get("keys", []), _no=meta.get("no", ""),
+                                  no=meta.get("serial", "")), None)
+    if meta.get("stamp"):                                   # the red stamp lands on the key reveal of the reel
+        S.stamp(800, 560, S.t(1, 0.35) if len(beats) > 1 else max(dur * 0.42, 0.9))
 
     wx = LAYOUT_WOLF_X.get(sc["layout"], 540)
     if sc["layout"] not in ("hook", "outro", "crowd"):
@@ -4212,9 +4306,10 @@ def scene_page(i, sc, beats, dur, prev, wolf_files, pose_dims, font_head, font_c
            .replace("__GT__", str(int(gh * 0.8))).replace("__ZS__", str(ZONE_SCALE)).replace("__ZOY__", str(ZONE_ORIGIN_Y))
            .replace("__BRANDY__", str(GROUND + 78)))
     js = (STAGE_JS.replace("__DUR__", f"{dur:.3f}").replace("__EXIT__", str(EXIT_T)).replace("__CAM__", str(CAM))
-          .replace("__WOLF__", json.dumps({"x0": x0, "x1": wx, "pop0": pop0})))
+          .replace("__WOLF__", json.dumps({"x0": x0, "x1": wx, "pop0": pop0}))
+          .replace("__SHAKES__", json.dumps(S.shakes)))
     page = (f"<!doctype html><html lang='fa' dir='rtl'><head><meta charset='utf-8'>{font_head}<style>{font_css}{css}</style></head>"
-            f"<body><div class='bgglow'></div><div class='ground'></div><div class='brand'><span>{html.escape(BRAND_FA)}</span><span class='sep'>|</span><span class='en'>{html.escape(BRAND_EN)}</span></div><div class='zone'>{''.join(S.zone)}</div>{''.join(S.fixed)}"
+            f"<body><div class='bgglow'></div><div class='grain'></div><div class='ground'></div><div class='brand'><span>{html.escape(BRAND_FA)}</span><span class='sep'>|</span><span class='en'>{html.escape(BRAND_EN)}</span></div><div class='zone'>{''.join(S.zone)}</div>{''.join(S.fixed)}"
             f"<div id='wolf'><div class='glow'></div><div class='m'>{''.join(imgs)}</div></div>{subs}"
             f"<script>{js}</script></body></html>")
     return page, S.sfx, (seq[-1][0], wx)
@@ -4334,6 +4429,19 @@ def font_setup(d):
     return "", css
 
 
+def next_serial(seed):
+    """Case-file number of this reel (kept in the history folder so the numbers keep counting up)."""
+    base = os.environ.get("REEL_HISTORY_DIR")
+    path = Path(base) / "case_no.txt" if base else None
+    try:
+        n = int(path.read_text(encoding="utf-8").strip()) if path and path.exists() else None
+    except (OSError, ValueError):
+        n = None
+    if n is None:
+        n = 1 if path else int(hashlib.md5(seed.encode()).hexdigest(), 16) % 90 + 10
+    return fix_persian(f"{n:03d}"), path
+
+
 async def build(story, d, dst):
     scenes = story["scenes"]
     n = len(scenes)
@@ -4347,6 +4455,11 @@ async def build(story, d, dst):
         dims[pose] = _png_size(src)
     assign_icons(story)
     font_head, font_css = font_setup(d)
+    serial_no, counter_path = next_serial(story["hook"])
+    stamp_i = next((k for k, s in enumerate(scenes) if s["layout"] in ("bigstat", "compare", "graph")), None)
+    if stamp_i is None and n > 3:
+        stamp_i = n // 2
+    content_idx = {k: m for m, k in enumerate(range(1, n - 1), start=1)}
 
     # 1) voice: one request, cut back into sentences; every scene's length comes from its narration
     await prepare_voice([s["say"] for s in scenes])
@@ -4370,7 +4483,9 @@ async def build(story, d, dst):
         fin = END_PAUSE if i == n - 1 else SCENE_PAUSE
         narr = [(norm(txt), t0, max(t1 - chunk_pause(txt, j == last_j, fin), t0 + 0.3))
                 for j, (txt, t0, t1) in enumerate(timing)]
-        page, sfx, prev = scene_page(i, sc, beats, durs[i], prev, wolf_files, dims, font_head, font_css, subs, narr)
+        meta = {"no": fix_persian(f"{content_idx[i]:02d}") if i in content_idx else "", "serial": serial_no,
+                "stamp": i == stamp_i}
+        page, sfx, prev = scene_page(i, sc, beats, durs[i], prev, wolf_files, dims, font_head, font_css, subs, narr, meta)
         f = d / f"scene_{i:02d}.html"
         f.write_text(page, encoding="utf-8")
         pages.append(f)
@@ -4378,14 +4493,14 @@ async def build(story, d, dst):
         counts.append(max(f1 - f0, 1))
         cum += durs[i]
         if i > 0:
-            events.append((max(starts[i] - 0.34, 0.0), "whoosh", 0.55))
+            events.append((max(starts[i] - 0.30, 0.0), "paper", 0.8))
         last = -1.0
         for (t, kind) in sorted(sfx):
             if kind == "pop" and t - last < 0.09:
                 continue
             if kind == "pop":
                 last = t
-            events.append((starts[i] + t, kind, 0.8 if kind == "pop" else 0.9))
+            events.append((starts[i] + t, kind, {"pop": 0.8, "stamp": 1.0}.get(kind, 0.9)))
 
     # 3) frames
     frames = d / "frames"
@@ -4407,6 +4522,12 @@ async def build(story, d, dst):
         make_bed(total, bed)
     dst.parent.mkdir(parents=True, exist_ok=True)
     assemble(frames, voice, sfx_wav, bed, bed_is_music, total, dst)
+    if counter_path:
+        try:
+            counter_path.parent.mkdir(parents=True, exist_ok=True)
+            counter_path.write_text(str(int(re.sub(r"\D", "", serial_no.translate(_TO_EN)) or 0) + 1), encoding="utf-8")
+        except OSError:
+            pass
     print(f"Build completed successfully: {dst}")
     print(f"  length {total:.1f}s | {n} scenes | layouts: {' '.join(s['layout'] for s in scenes)}")
 
