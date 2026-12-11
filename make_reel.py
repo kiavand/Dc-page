@@ -18,8 +18,8 @@ import re
 import subprocess
 import sys
 import tempfile
-import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import wave
 from pathlib import Path
@@ -153,7 +153,7 @@ def notify_telegram(text):
     if not token or not chat:
         return
     try:
-        data = urllib.parse.urlencode({"chat_id": chat, "text": text[:3900]}).encode()
+        data = urllib.parse.urlencode({"chat_id": chat, "text": text[:3900]}).encode("utf-8")
         req = urllib.request.Request(f"https://api.telegram.org/bot{token}/sendMessage", data=data)
         urllib.request.urlopen(req, timeout=20).read()
     except Exception:
@@ -214,7 +214,7 @@ async def synth(text):
         raise TTSConfigError("Missing GEMINI_API_KEY")
     cache_dir = Path(os.environ.get("TTS_CACHE_DIR", ".tts_cache"))
     cache_dir.mkdir(parents=True, exist_ok=True)
-    key = hashlib.sha256(f"{GEMINI_MODEL}|{GEMINI_VOICE}|{text}".encode()).hexdigest()[:24]
+    key = hashlib.sha256(f"{GEMINI_MODEL}|{GEMINI_VOICE}|{text}".encode("utf-8")).hexdigest()[:24]
     cached = cache_dir / f"{key}.wav"
     if TTS_CACHE and cached.exists() and cached.stat().st_size > 800:
         return cached.read_bytes()
@@ -262,7 +262,10 @@ def split_narration(wav, texts):
         target = int(total_frames * (acc / tot_w))
         lo = max(10, target - int(1.2 / 0.01))
         hi = min(total_frames - 10, target + int(1.2 / 0.01))
-        best = min(range(lo, max(lo + 1, hi)), key=lambda idx: env[idx])
+        if hi <= lo:
+            best = max(0, min(total_frames - 1, target))
+        else:
+            best = min(range(lo, hi), key=lambda idx: env[idx])
         cuts.append(best * 0.01)
 
     pts = [0.0] + cuts + [len(s) / rate]
@@ -280,6 +283,8 @@ def split_narration(wav, texts):
 
 
 def num_to_words_fa(n):
+    if n < 0:
+        return "منفی " + num_to_words_fa(-n)
     ones = ["", "یک", "دو", "سه", "چهار", "پنج", "شش", "هفت", "هشت", "نه",
             "ده", "یازده", "دوازده", "سیزده", "چهارده", "پانزده", "شانزده", "هفده", "هجده", "نوزده"]
     tens = ["", "", "بیست", "سی", "چهل", "پنجاه", "شصت", "هفتاد", "هشتاد", "نود"]
@@ -308,9 +313,9 @@ def speakable(text):
 
 # ------------------------------------------------------------------ Audio helpers
 def run(cmd):
-    p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    p = subprocess.run([str(x) for x in cmd], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     if p.returncode != 0:
-        raise RuntimeError(f"Command failed: {' '.join(cmd[:6])}\n{p.stderr[-800:]}")
+        raise RuntimeError(f"Command failed: {' '.join(str(x) for x in cmd[:6])}\n{p.stderr[-800:]}")
     return p.stdout
 
 
@@ -335,7 +340,8 @@ def silence_wav(dst, seconds):
 
 def concat_wavs(paths, dst, d):
     lst = d / f"cat_{os.urandom(3).hex()}.txt"
-    lst.write_text("\n".join(f"file '{Path(p).resolve()}'" for p in paths))
+    lines = [f"file '{Path(p).resolve().as_posix()}'" for p in paths]
+    lst.write_text("\n".join(lines), encoding="utf-8")
     run(["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", str(lst), "-c", "copy", str(dst)])
 
 
@@ -426,7 +432,6 @@ def wolf_svg(wolf="happy", pdir="up", pal=None):
     shirt_color = "#1E293B" if suit else "#F8FAFC"
     shirt_stroke = accent if suit else "#0F172A"
 
-    # Eyes & brows per emotion
     eyes_svg = """
       <circle cx="95" cy="67" r="5" fill="#0F172A"/>
       <circle cx="96.5" cy="65.5" r="1.8" fill="#FFFFFF"/>
@@ -613,9 +618,9 @@ def stage_graphic(visual, title, body, idx, pal):
             <path d="M110 405 C 320 395, 510 285, 665 65" stroke="{accent}" stroke-width="7" stroke-linecap="round"/>
             <circle cx="665" cy="65" r="13" fill="{accent}"/>
             <rect x="230" y="325" width="185" height="42" rx="10" fill="#111827" stroke="{bad_c}" stroke-width="2"/>
-            <text x="322" y="353" fill="#F8FAFC" font-size="22" font-family="Vazirmatn" text-anchor="middle">✕ فقط شانس!</text>
+            <text x="322" y="353" fill="#F8FAFC" font-size="22" font-family="Vazirmatn, Tahoma, sans-serif" text-anchor="middle">✕ فقط شانس!</text>
             <rect x="445" y="275" width="205" height="42" rx="10" fill="#111827" stroke="{ok_c}" stroke-width="2"/>
-            <text x="547" y="303" fill="#F8FAFC" font-size="22" font-family="Vazirmatn" text-anchor="middle">✓ اثر مرکب</text>
+            <text x="547" y="303" fill="#F8FAFC" font-size="22" font-family="Vazirmatn, Tahoma, sans-serif" text-anchor="middle">✓ اثر مرکب</text>
           </svg>
         </div>"""
 
@@ -797,7 +802,11 @@ async def render_frames(html_jobs):
         browser = await p.chromium.launch()
         page = await browser.new_page(viewport={"width": W, "height": H}, device_scale_factor=1)
         for html_str, png_path in html_jobs:
-            await page.set_content(html_str, wait_until="networkidle")
+            await page.set_content(html_str, wait_until="load")
+            try:
+                await asyncio.wait_for(page.evaluate("document.fonts.ready"), timeout=4.0)
+            except Exception:
+                pass
             await page.screenshot(path=str(png_path))
         await browser.close()
 
@@ -808,7 +817,8 @@ def render_clip(png_path, dur, out_mp4):
           f"zoompan=z='1+0.025*on/{frames}':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':"
           f"d={frames}:s={W}x{H}:fps={FPS},format=yuv420p")
     run(["ffmpeg", "-y", "-loop", "1", "-i", str(png_path),
-         "-vf", vf, "-t", f"{dur:.3f}", "-c:v", "libx264", "-pix_fmt", "yuv420p", str(out_mp4)])
+         "-vf", vf, "-t", f"{dur:.3f}", "-r", str(FPS),
+         "-c:v", "libx264", "-pix_fmt", "yuv420p", str(out_mp4)])
 
 
 async def build(hook, scenes, d, dst):
@@ -868,7 +878,7 @@ async def build(hook, scenes, d, dst):
     make_bed(total_dur, bed_wav)
 
     vid_list = d / "vids.txt"
-    vid_list.write_text("\n".join(f"file '{c[2].resolve()}'" for c in clips))
+    vid_list.write_text("\n".join(f"file '{c[2].resolve().as_posix()}'" for c in clips), encoding="utf-8")
     raw_vid = d / "raw_vid.mp4"
     run(["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", str(vid_list), "-c", "copy", str(raw_vid)])
 
