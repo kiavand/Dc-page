@@ -22,7 +22,7 @@ jobs:
       TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
       GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
       TTS_CACHE_DIR: ${{ github.workspace }}/.tts_cache
-      WOLF_H: "300"          # wolf height in px (reference-video proportion)
+      WOLF_H: "460"          # wolf height in px (reference-video proportion)
       SUBTITLES: "0"         # 1 = captions under the ground line
 
     steps:
