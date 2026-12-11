@@ -22,6 +22,8 @@ jobs:
       TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
       GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
       TTS_CACHE_DIR: ${{ github.workspace }}/.tts_cache
+      WOLF_H: "300"          # wolf height in px (reference-video proportion)
+      SUBTITLES: "0"         # 1 = captions under the ground line
 
     steps:
       - name: Checkout repository
@@ -45,6 +47,7 @@ jobs:
         run: |
           test -n "$TELEGRAM_BOT_TOKEN" || { echo "::error::Missing TELEGRAM_BOT_TOKEN"; exit 1; }
           test -n "$TELEGRAM_CHAT_ID" || { echo "::error::Missing TELEGRAM_CHAT_ID"; exit 1; }
+          test -f assets/wolf/wolf_01.png || { echo "::error::Missing assets/wolf/wolf_01.png (wolf pose images)"; exit 1; }
           test -n "$GEMINI_API_KEY" || { echo "::error::Missing GEMINI_API_KEY"; exit 1; }
 
       - name: Restore voice cache
@@ -60,7 +63,7 @@ jobs:
         run: python bot.py poll
 
       - name: Install FFmpeg, Persian fallback fonts and Chromium
-        if: (steps.poll.outputs.jobs != '0' || hashFiles('work/job_*.txt') != '') && steps.poll.outputs.paused != 'true'
+        if: (steps.poll.outputs.jobs != '0' || hashFiles('work/job_*.json') != '') && steps.poll.outputs.paused != 'true'
         run: |
           sudo apt-get update
           sudo apt-get install -y ffmpeg fontconfig fonts-noto-core fonts-noto-extra
@@ -69,7 +72,7 @@ jobs:
 
       - name: Build and send reels
         id: build
-        if: (steps.poll.outputs.jobs != '0' || hashFiles('work/job_*.txt') != '') && steps.poll.outputs.paused != 'true'
+        if: (steps.poll.outputs.jobs != '0' || hashFiles('work/job_*.json') != '') && steps.poll.outputs.paused != 'true'
         run: python bot.py build
 
       - name: Save voice cache
@@ -80,7 +83,7 @@ jobs:
           key: tts-${{ github.run_id }}
 
       - name: Save polling state and pending jobs
-        if: always() && (steps.poll.outputs.changed == 'true' || hashFiles('work/job_*.txt') != '')
+        if: always() && (steps.poll.outputs.changed == 'true' || hashFiles('work/job_*.json') != '')
         run: |
           git config user.name "reel-bot"
           git config user.email "reel-bot@users.noreply.github.com"
