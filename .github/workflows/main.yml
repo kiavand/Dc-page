@@ -47,7 +47,7 @@ jobs:
         run: |
           test -n "$TELEGRAM_BOT_TOKEN" || { echo "::error::Missing TELEGRAM_BOT_TOKEN"; exit 1; }
           test -n "$TELEGRAM_CHAT_ID" || { echo "::error::Missing TELEGRAM_CHAT_ID"; exit 1; }
-          test -f assets/wolf/wolf_01.png || { echo "::error::Missing assets/wolf/wolf_01.png (wolf pose images)"; exit 1; }
+          test -f assets/wolf/wolf_01.png || test -f wolf_01.png || { echo "::error::Missing wolf_01.png (wolf pose images)"; exit 1; }
           test -n "$GEMINI_API_KEY" || { echo "::error::Missing GEMINI_API_KEY"; exit 1; }
 
       - name: Restore voice cache
