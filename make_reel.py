@@ -46,10 +46,12 @@ UA = ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
 # ------------------------------------------------------------------ config
 W, H = 1080, 1920
 FPS = int(os.environ.get("REEL_FPS", "30") or 30)
-GROUND = 1560                         # y of the dashed ground line (the wolf's feet)
-TITLE_Y = 290                         # y of the pill title
-ZONE_SCALE, ZONE_ORIGIN_Y = 0.90, 380 # diagrams are drawn on a 1080x(430..1190) canvas and scaled into the free area
-KEY_Y = 1318                          # y of the keyword chips (the band next to the wolf)
+GROUND = 1630                         # y of the dashed ground line (the wolf's feet)
+TITLE_Y = 320                         # y of the pill title
+ZONE_SCALE, ZONE_ORIGIN_Y = 1.0, 800  # diagrams use the full 430..1190 canvas; the camera push (CAM) scales around the origin
+CAM = float(os.environ.get("CAM_PUSH", "0.03") or 0.03)   # slow zoom of the diagram area over a scene
+KEY_Y = 1450                          # y of the keyword chips (the band beside the wolf)
+BRAND_FA, BRAND_EN = "آقای استمرار", "Mr.Continuity"   # minimal brand line under the ground line
 WOLF_H = int(os.environ.get("WOLF_H", "400") or 400)   # character height in px (reference video: ~14%, now ~21%)
 SUBTITLES = os.environ.get("SUBTITLES", "0").strip() == "1"
 RENDER_WORKERS = int(os.environ.get("RENDER_WORKERS", "3") or 3)
@@ -3096,11 +3098,19 @@ body{font-family:__FONT__;__RENDER__color:#fff;position:relative;direction:rtl}
 .c{top:0;transform:translate(-50%,-50%)}.cb{top:0;transform:translate(-50%,-100%)}.ct{top:0;transform:translate(-50%,0)}
 .pill{background:#fff;color:#0b0b0b;font-weight:800;border-radius:999px;padding:14px 46px;font-size:52px;line-height:1.4;
  box-shadow:0 0 44px rgba(255,255,255,.16)}
-.pill.sm{font-size:38px;padding:9px 32px}.pill.xs{font-size:30px;padding:6px 24px}
+.pill.sm{font-size:38px;padding:9px 32px}.pill.xs{font-size:34px;padding:7px 26px}
 .pill.ol{background:#000;color:#fff;border:3px solid #fff;box-shadow:none}
 .tag{border:2.5px solid rgba(255,255,255,.9);border-radius:16px;padding:6px 22px;font-size:34px;font-weight:700;background:#000;line-height:1.4}
 .txt{font-weight:700;font-size:44px;line-height:1.45;text-align:center}
 .dim{opacity:.38}
+.brand{position:absolute;left:0;width:__W__px;top:__BRANDY__px;display:flex;justify-content:center;align-items:center;gap:20px;
+ font-size:30px;font-weight:600;color:rgba(255,255,255,.55);letter-spacing:.4px;direction:rtl}
+.brand .sep{opacity:.5;font-weight:400}.brand .en{direction:ltr;font-weight:500;letter-spacing:1.2px}
+.wd{white-space:nowrap}
+.w{display:inline-block;opacity:0;will-change:transform,opacity,filter}
+.w.hl{background:linear-gradient(#fff,#fff) no-repeat 100% 50%;background-size:0% 100%;border-radius:20px;padding:0 20px;color:#fff}
+.ring{border:3px solid #fff;border-radius:50%;box-sizing:border-box}
+
 .big{font-weight:900;font-size:176px;line-height:1.1;letter-spacing:-2px;text-shadow:0 0 50px rgba(255,255,255,.25)}
 .val{font-weight:900;font-size:76px;line-height:1.2;text-shadow:0 0 34px rgba(255,255,255,.22)}
 .box{border:3.5px solid #fff;border-radius:30px;background:rgba(255,255,255,.035);box-sizing:border-box}
@@ -3134,13 +3144,20 @@ const els=[...document.querySelectorAll('.el')];
 const wolfEl=document.getElementById('wolf'), wm=wolfEl.querySelector('.m');
 const poses=[...wolfEl.querySelectorAll('img')];
 const subs=[...document.querySelectorAll('.sub')];
-const DUR=__DUR__, EXIT=DUR-__EXIT__, GLIDE=.38;
+const zone=document.querySelector('.zone');
+const DUR=__DUR__, EXIT=DUR-__EXIT__, GLIDE=.38, CAM=__CAM__;
 const WOLF=__WOLF__;   // {x0,x1,pop0}
+const SHAPES='.ico path,.ico circle,.ico rect,.ico line,.ico polyline,.ico ellipse,.ico polygon';
+els.forEach(e=>{
+  if(e.dataset.a==='words'){e._w=[...e.querySelectorAll('.w')];e._wt=JSON.parse(e.dataset.wt);}
+  if(e.dataset.ink){e._sh=[...e.querySelectorAll(SHAPES)];e._sh.forEach(s=>{s.setAttribute('pathLength','1');s.style.strokeDasharray='1';});}
+});
 function fmt(v,e){let n=e.dataset.dec?(+v).toFixed(+e.dataset.dec):Math.round(v);
   let s=String(n); if(e.dataset.grp==='1'){s=(+n).toLocaleString('en-US',{minimumFractionDigits:+(e.dataset.dec||0),maximumFractionDigits:+(e.dataset.dec||0)}).replace(/,/g,'٬');}
   return (e.dataset.pre||'')+fa(s)+(e.dataset.suf||'');}
 function seek(t){
   let sig='';
+  const q0=CL((t-EXIT)/__EXIT__);
   for(const e of els){
     const t0=+e.dataset.t,d=+e.dataset.d||.45,a=e.dataset.a||'pop';
     const p=CL((t-t0)/d);
@@ -3149,10 +3166,22 @@ function seek(t){
       op=1;
       if(a==='fade') op=E(p);
       else if(a==='pop'){tf='scale('+(.55+.45*B(p)).toFixed(4)+')';op=Math.min(1,p*4);}
+      else if(a==='stamp'){tf='scale('+(1.75-.75*B(p)).toFixed(4)+') rotate('+(-(1-E(p))*7).toFixed(2)+'deg)';op=Math.min(1,p*5);}
+      else if(a==='flip'){tf='perspective(700px) rotateX('+(-(1-E(p))*85).toFixed(2)+'deg) translateY('+(-(1-E(p))*20).toFixed(1)+'px)';op=Math.min(1,p*3);}
+      else if(a==='ripple'){tf='scale('+(.25+1.55*E(p)).toFixed(4)+')';op=p<1?(1-p)*.75:0;}
       else if(a==='rise'){tf='translateY('+((1-E(p))*54).toFixed(2)+'px)';op=E(p);}
       else if(a==='drop'){tf='translateY('+(-(1-E(p))*54).toFixed(2)+'px)';op=E(p);}
       else if(a==='slide'){tf='translateX('+((1-E(p))*(+e.dataset.dx||140)).toFixed(2)+'px)';op=E(p);}
       else if(a==='grow'){tf='scaleY('+Math.max(.001,E(p)).toFixed(4)+')';op=Math.min(1,p*6);}
+      else if(a==='words'){
+        e._w.forEach((w,i)=>{const q=CL((t-e._wt[i])/.5),eq=E(q);
+          w.style.opacity=eq.toFixed(3);
+          w.style.transform='translateY('+((1-eq)*44).toFixed(1)+'px) scale('+(.82+.18*B(q)).toFixed(3)+')';
+          w.style.filter=q<1?'blur('+((1-eq)*9).toFixed(1)+'px)':'none';
+          if(w.classList.contains('hl')){const h=E(CL((t-e._wt[i]-.12)/.38));
+            w.style.backgroundSize=(h*100).toFixed(1)+'% 100%';w.style.color=h>.55?'#000':'#fff';}
+          sig+=eq.toFixed(2);});
+      }
       else if(a==='draw'){e.querySelectorAll('.dr').forEach(x=>{const dt=+x.dataset.dt||0,dd=+x.dataset.dd||d;
           x.style.strokeDashoffset=(1-E(CL((t-t0-dt)/dd))).toFixed(4);
           if(x.dataset.fill){x.style.fillOpacity=E(CL((t-t0-dt-dd*.6)/(dd*.5))).toFixed(3);} });}
@@ -3160,14 +3189,19 @@ function seek(t){
           const A=k[i],Bk=k[i+1],q=CL((t-A[0])/Math.max(1e-6,Bk[0]-A[0]));
           const x=A[1]+(Bk[1]-A[1])*q,y=A[2]+(Bk[2]-A[2])*q,r=A[3]+(Bk[3]-A[3])*q;
           tf='translate('+x.toFixed(2)+'px,'+y.toFixed(2)+'px) rotate('+r.toFixed(2)+'deg)';op=Math.min(1,(t-t0)/.2);}
+      if(e._sh){const k=E(CL((t-t0-.06)/.8));e._sh.forEach(s=>s.style.strokeDashoffset=(1-k).toFixed(3));sig+=k.toFixed(2);}
+      if(e.dataset.fl&&p>=1&&a!=='move'){tf+=' translateY('+(Math.sin((t-t0)*2*Math.PI/2.8)*6).toFixed(2)+'px)';}
       if(e.dataset.x&&t>+e.dataset.x){op*=CL(1-(t-+e.dataset.x)/.16);}
-      if(e.dataset.cnt){const c=e.querySelector('.cnt');if(c){const q=E(CL((t-t0-.05)/(+e.dataset.cnt)));
-          const txt=fmt(+c.dataset.from+(+c.dataset.to-+c.dataset.from)*q,c);if(c.textContent!==txt)c.textContent=txt;}}
-      if(t>EXIT)op*=CL(1-(t-EXIT)/__EXIT__);
+      if(e.dataset.cnt){const c=e.querySelector('.cnt');if(c){const dur=+e.dataset.cnt,q=E(CL((t-t0-.05)/dur));
+          const txt=fmt(+c.dataset.from+(+c.dataset.to-+c.dataset.from)*q,c);if(c.textContent!==txt)c.textContent=txt;
+          const bq=CL((t-t0-.05-dur)/.35);if(bq>0&&bq<1)tf+=' scale('+(1+.07*Math.sin(Math.PI*bq)).toFixed(4)+')';}}
+      if(q0>0){op*=1-q0;if(a!=='move'&&a!=='draw'&&a!=='grow'&&a!=='words')tf+=' translateY('+(-q0*26).toFixed(1)+'px) scale('+(1-.06*q0).toFixed(4)+')';}
     }
     e.style.visibility=op>0.002?'visible':'hidden';e.style.opacity=op.toFixed(3);e.style.transform=tf;
     sig+=op.toFixed(3)+tf+'|'+(e.dataset.cnt?e.textContent:'');
   }
+  // camera push on the diagram area
+  const zs=1+CAM*t/DUR;zone.style.transform='scale('+zs.toFixed(5)+')';sig+=zs.toFixed(4);
   // wolf: glide to its spot, breathe (12 fps), pop on every new pose
   const gp=E(CL(t/GLIDE)),x=WOLF.x0+(WOLF.x1-WOLF.x0)*gp,q=Math.floor(t*12)/12;
   const bob=Math.sin(q*2*Math.PI/2.4),sway=Math.sin(q*2*Math.PI/3.3);
@@ -3354,8 +3388,10 @@ class Stage:
         tw = self.word_t(label)
         return float(tw) if tw is not None else beat_of(i, n, len(self.beats))
 
-    def add(self, inner, x, y, beat=0, delay=0.0, a="pop", d=0.45, anchor="c", sfx="pop", end=None, extra="", fixed=False):
+    def add(self, inner, x, y, beat=0, delay=0.0, a="pop", d=0.45, anchor="c", sfx="pop", end=None, extra="", fixed=False,
+            ink=False, fl=False):
         t0 = self.t(beat, delay)
+        extra = extra + (" data-ink='1'" if ink else "") + (" data-fl='1'" if fl else "")
         cls = {"c": "c", "b": "cb", "t": "ct"}[anchor]
         endattr = f" data-x='{round(end, 3)}'" if end is not None else ""
         (self.fixed if fixed else self.zone).append(
@@ -3364,6 +3400,11 @@ class Stage:
         if sfx:
             self.sfx.append((t0, sfx))
         return t0
+
+    def ripple(self, x, y, beat, delay=0.0, size=190, fixed=True):
+        """An expanding ring behind a stamped element (a soft 'impact' for key concepts)."""
+        return self.add(f"<div class='ring' style='width:{size}px;height:{size}px'></div>", x, y, beat, delay, "ripple", 0.7,
+                        sfx=None, fixed=fixed)
 
     def svg(self, inner, beat=0, delay=0.0, a="draw", d=1.0, sfx=None, extra=""):
         t0 = self.t(beat, delay)
@@ -3375,18 +3416,36 @@ class Stage:
 
     def title(self, text):
         if text:
-            self.add(pill(text), 540, TITLE_Y, 0, 0.04, "pop", 0.5, fixed=True)
+            self.add(pill(text), 540, TITLE_Y, 0, 0.04, "flip", 0.55, fixed=True)
 
 
-def hl_html(text, words):
-    """Escape a line and put the key words on a white highlighter pill (key words are 'drawn' into the picture)."""
-    out = html.escape(text)
-    for w in sorted({norm(x) for x in words or [] if x}, key=len, reverse=True):
-        if len(w) < 3:
-            continue
-        out = re.sub(r"(?<![\w])(" + re.escape(html.escape(w)) + r"[\w\u200c]*)",
-                     r"<span style='background:#fff;color:#000;border-radius:16px;padding:0 14px'>\1</span>", out, count=1)
-    return out
+def words_el(S, text, hl_words, x, y, style, max_chars, base=0.1, fixed=False):
+    """A text block whose words fly in one by one, exactly when the narrator says them (key words get a highlighter wipe)."""
+    lines = wrap_words(fix_persian(strip_marks(text)), max_chars)[:5] or [""]
+    hl = {norm(w) for w in (hl_words or []) if w}
+    toks = [w for l in lines for w in l.split()]
+    start = S.t(0, base)
+    times, cur = [], start
+    for w in toks:
+        tw = S.word_t(w)
+        t = tw if tw is not None else cur + 0.16
+        t = max(t, cur + 0.07) if times else max(t, start)
+        times.append(round(min(t, max(S.dur - 1.0, start + 0.3)), 3))
+        cur = t
+    html_lines, k = [], 0
+    for l in lines:
+        parts = []
+        for w in l.split():
+            is_hl = norm(w) in hl or any(len(h) >= 3 and norm(w).startswith(h) for h in hl)
+            parts.append(f"<span class='w{' hl' if is_hl else ''}'>{html.escape(w)}</span>")
+            k += 1
+        html_lines.append(" ".join(parts))
+    S.add(f"<div class='wd' style='{style}'>{'<br>'.join(html_lines)}</div>", x, y, times[0] if times else start, 0.0,
+          "words", 0.4, sfx=None, fixed=fixed, extra=f"data-wt='{json.dumps(times)}'")
+    for n_, t in enumerate(times):
+        if n_ % 3 == 0:
+            S.sfx.append((t, "pop"))
+    return times
 
 
 def add_keys(S, keys, wx):
@@ -3413,7 +3472,8 @@ def add_keys(S, keys, wx):
         end = ranked[rank + 1] if rank + 1 < len(ranked) else None
         inner = (f"<div style='display:flex;flex-direction:column;align-items:center;gap:18px'>"
                  f"{badge(k['icon'], 190)}<div class='pill ol sm fit' data-maxw='360'>{esc(k['word'])}</div></div>")
-        S.add(inner, x, KEY_Y, starts[i], 0.0, "pop", 0.45, end=end, fixed=True)
+        S.ripple(x, KEY_Y - 30, starts[i])
+        S.add(inner, x, KEY_Y, starts[i], 0.0, "stamp", 0.5, end=end, fixed=True, ink=True, fl=True)
 
 
 def path_el(d, dt=0.0, dd=0.8, cls="st", fill=False):
@@ -3431,35 +3491,26 @@ def beat_of(i, n_items, n_beats):
 # ------------------------------------------------------------------ layouts
 # Every layout: L_xxx(S, d, ctx) draws into the Stage and returns nothing. d = scene data (already normalized).
 def L_hook(S, d, ctx):
-    S.add(f"<div class='pill ol xs'>{esc(BRAND_NAME)}</div>", 540, 236, 0, 0.0, "fade", 0.5, sfx=None, fixed=True)
     text = d.get("text", "")
-    lines = wrap_words(fix_persian(strip_marks(text)), 15)[:4] or [""]
+    clean = fix_persian(strip_marks(text))
+    lines_n = len(wrap_words(clean, 15)[:4]) or 1
     hl = fix_persian(strip_marks(d.get("hl", "")))
     if not hl:
-        words = [w for w in re.split(r"\s+", " ".join(lines)) if len(re.sub(r"[^\w]", "", w)) >= 4]
+        words = [w for w in re.split(r"\s+", clean) if len(re.sub(r"[^\w]", "", w)) >= 4]
         hl = max(words, key=len) if words else ""
-    fs = 118 if max(len(l) for l in lines) <= 12 else 104
-    y0 = 760 - (len(lines) - 1) * 96
-    for i, line in enumerate(lines):
-        parts = []
-        for w in line.split():
-            if hl and re.sub(r"[^\w]", "", w) == re.sub(r"[^\w]", "", hl):
-                parts.append(f"<span style='background:#fff;color:#000;border-radius:22px;padding:0 24px'>{html.escape(w)}</span>")
-            else:
-                parts.append(html.escape(w))
-        S.add(f"<div style='font-weight:900;font-size:{fs}px;line-height:1.35;text-align:center'>{' '.join(parts)}</div>",
-              540, y0 + i * (fs + 36), 0, 0.12 + 0.2 * i, "rise", 0.55, sfx="pop" if i == 0 else None, fixed=True)
-    S.add(f"<div class='pill ol sm'>{esc(TEASER)} &#8595;</div>", 540, 1040, len(S.beats) - 1 if len(S.beats) > 1 else 0,
-          1.0 if len(S.beats) == 1 else 0.2, "pop", 0.45, fixed=True)
+    fs = 118 if max(len(l) for l in wrap_words(clean, 15)[:4] or [""]) <= 12 else 104
+    words_el(S, clean, [hl], 540, 760 - (lines_n - 1) * 8, f"font-weight:900;font-size:{fs}px;line-height:1.42;text-align:center",
+             15, base=0.05, fixed=True)
+    S.add(f"<div class='pill ol sm'>{esc(TEASER)} &#8595;</div>", 540, 1110, len(S.beats) - 1 if len(S.beats) > 1 else 0,
+          1.1 if len(S.beats) == 1 else 0.2, "flip", 0.5, fixed=True)
 
 
 def L_outro(S, d, ctx):
-    S.add(f"<div class='pill ol xs'>{esc(BRAND_NAME)}</div>", 540, 236, 0, 0.0, "fade", 0.5, sfx=None, fixed=True)
-    S.add(f"<div class='quote' style='font-size:84px;width:880px;line-height:1.5'>{esc(d.get('text') or SLOGAN)}</div>",
-          540, 600, 0, 0.1, "rise", 0.6, sfx="pop", fixed=True)
+    words_el(S, d.get("text") or SLOGAN, ["استمرار"], 540, 600, "font-weight:800;font-size:84px;line-height:1.5;text-align:center",
+             16, base=0.1, fixed=True)
     for i, (kind, label) in enumerate(CTA_ITEMS):
         S.add(f"<div class='pill ol' style='gap:20px;font-size:48px'>{wicon(kind, 58)}<span>{esc(label)}</span></div>",
-              540, 800 + i * 120, 0, 0.9 + 0.35 * i, "pop", 0.45, sfx="pop", fixed=True)
+              540, 820 + i * 125, 0, 0.9 + 0.35 * i, "flip", 0.5, sfx="pop", fixed=True)
 
 
 def L_compare(S, d, ctx):
@@ -3470,11 +3521,12 @@ def L_compare(S, d, ctx):
     for i, it in enumerate(items):
         b, x = S.tb(it["label"], i, n), xs[i]
         S.add(pill(it["label"], "sm"), x, 640, b, 0.0, "pop", 0.45)
-        S.add(badge(it["icon"], 230), x, 840, b, 0.14, "pop", 0.5)
+        S.ripple(x, 840, b, 0.14, 230, fixed=False)
+        S.add(badge(it["icon"], 230), x, 840, b, 0.14, "stamp", 0.55, ink=True, fl=True)
         if it.get("value"):
             vh, counts = value_html(it["value"], "val")
             S.add(vh, x, 1040, b, 0.36, "rise", 0.55, sfx="pop", extra="data-cnt='1.0'" if counts else "")
-    dots = "".join(f"<path class='dot' d='M540 1250 L{x} 972'/>" for x in xs)
+    dots = "".join(f"<path class='dot' d='M540 1215 L{x} 972'/>" for x in xs)
     S.svg(dots, 0, 0.5, "fade", 0.8)
 
 
@@ -3484,9 +3536,11 @@ def L_checklist(S, d, ctx):
     n = len(rows)
     h = 120 * n + 80
     top = 560
-    S.add(f"<div class='box' style='width:820px;height:{h}px'></div>", 560, top + h // 2, 0, 0.1, "fade", 0.5, sfx=None)
+    row_t = [S.t(S.tb(r["text"], i, n)) for i, r in enumerate(rows)]
+    t_box = max(min(row_t) - 0.45, 0.05)
+    S.add(f"<div class='box' style='width:820px;height:{h}px'></div>", 560, top + h // 2, float(t_box), 0.0, "fade", 0.4, sfx=None)
     if d.get("heading"):
-        S.add(pill(d["heading"], "xs ol"), 560, top, 0, 0.2, "pop", 0.4)
+        S.add(pill(d["heading"], "xs ol"), 560, top, float(t_box), 0.12, "flip", 0.45)
     for i, r in enumerate(rows):
         b = S.tb(r["text"], i, n)
         y = top + 100 + i * 120
@@ -3501,10 +3555,11 @@ def L_checklist(S, d, ctx):
 def L_bigstat(S, d, ctx):
     S.title(d["title"])
     if d.get("icon"):
-        S.add(badge(d["icon"], 200), 540, 640, 0, 0.1, "pop", 0.5)
+        S.add(badge(d["icon"], 200), 540, 640, 0, 0.1, "stamp", 0.55, ink=True, fl=True)
     vh, counts = value_html(d["value"], "big")
     y = 860 if d.get("icon") else 800
-    S.add(vh, 540, y, 0, 0.3, "pop", 0.6, sfx="ding", extra="data-cnt='1.4'" if counts else "")
+    S.ripple(540, y, 0, 0.3, 360, fixed=False)
+    S.add(vh, 540, y, 0, 0.3, "stamp", 0.6, sfx="ding", extra="data-cnt='1.4'" if counts else "")
     S.svg(path_el(f"M250 {y + 120} H830", 0.0, 0.7), 0, 0.9, "draw", 1.0)
     if d.get("caption"):
         S.add(pill(d["caption"], "ol sm"), 540, y + 210, 1 if len(S.beats) > 1 else 0, 0.1 if len(S.beats) > 1 else 1.2,
@@ -3577,7 +3632,7 @@ def L_steps(S, d, ctx):
               x, base, b, 0.0, "grow", 0.5, anchor="b", sfx="pop")
         S.add(pill(text, "xs"), x, base - h - 46, b, 0.25, "rise", 0.4, sfx=None)
     fx = x0 + (n - 1) * sw + sw // 2
-    S.add(wicon("flag", 110), fx, base - (hstep * n + 80) - 150, len(S.beats) - 1, 0.5, "pop", 0.5, sfx="ding")
+    S.add(wicon("flag", 110), fx, base - (hstep * n + 80) - 150, len(S.beats) - 1, 0.5, "stamp", 0.55, sfx="ding", ink=True)
 
 
 def L_bars(S, d, ctx):
@@ -3606,16 +3661,17 @@ def L_bars(S, d, ctx):
 def L_quote(S, d, ctx):
     S.title(d["title"])
     if d.get("icon"):
-        S.add(wicon(d["icon"], 150), 540, 560, 0, 0.1, "pop", 0.5)
-    lines = wrap_words(fix_persian(strip_marks(d["text"])), 20)[:4]
+        S.add(wicon(d["icon"], 150), 540, 560, 0, 0.1, "stamp", 0.55, ink=True, fl=True)
+    clean = fix_persian(strip_marks(d["text"]))
+    lines = wrap_words(clean, 20)[:4]
     hw = [k["word"] for k in d.get("keys", [])]
     h = 90 + 108 * len(lines)
     cy = 880
     S.add(f"<div class='box' style='width:880px;height:{h}px'></div>", 540, cy, 0, 0.1, "fade", 0.5, sfx=None)
-    S.add(f"<div class='quote'>{'<br>'.join(hl_html(l, hw) for l in lines)}</div>", 540, cy, 0, 0.25, "rise", 0.55, sfx="pop")
+    words_el(S, clean, hw, 540, cy, "font-weight:800;font-size:66px;line-height:1.55;text-align:center", 20, base=0.3)
     if d.get("sub"):
         S.add(pill(d["sub"], "ol sm"), 540, cy + h // 2 + 80, 1 if len(S.beats) > 1 else 0,
-              0.1 if len(S.beats) > 1 else 1.0, "pop", 0.45)
+              0.1 if len(S.beats) > 1 else 1.0, "flip", 0.5)
 
 
 def _person(scale=1.0, hero=False):
@@ -3688,7 +3744,8 @@ def L_loop(S, d, ctx):
 
 def L_icon(S, d, ctx):
     S.title(d["title"])
-    S.add(badge(d["icon"], 340), 540, 790, 0, 0.12, "pop", 0.6, sfx="pop")
+    S.ripple(540, 790, 0, 0.12, 340, fixed=False)
+    S.add(badge(d["icon"], 340), 540, 790, 0, 0.12, "stamp", 0.65, sfx="pop", ink=True, fl=True)
     if d.get("label"):
         S.add(pill(d["label"], "ol"), 540, 1040, 0, 0.45, "rise", 0.5, sfx=None)
     if d.get("sub"):
@@ -4131,15 +4188,17 @@ def scene_page(i, sc, beats, dur, prev, wolf_files, pose_dims, font_head, font_c
     for k, p in enumerate(extra):
         if k + 1 < len(beats) and p != seq[-1][0]:
             seq.append((p, beats[k + 1]))
-    K = WOLF_H / 265.0
+    heights = sorted(ph for (_, ph) in pose_dims.values())
+    med = heights[len(heights) // 2] or 265
     imgs = []
     for n_, (pose, t0) in enumerate(seq):
         pose = next((c for c in [pose, *POSE_FALLBACK.get(pose, ()), "wave", "present", "tip"] if c in wolf_files),
                     next(iter(wolf_files)))
         end = seq[n_ + 1][1] if n_ + 1 < len(seq) else dur + 5
         pw, ph = pose_dims[pose]
+        hpx = WOLF_H * (ph / med if abs(ph / med - 1) <= 0.12 else 1.0)   # outliers (other resolution) get the standard size
         imgs.append(f"<img src='wolf/{pose}.png' data-t='{t0}' data-e='{end}' data-flip='{flip}' "
-                    f"style='height:{round(ph * K)}px;width:{round(pw * K)}px'>")
+                    f"style='height:{round(hpx)}px;width:{round(hpx * pw / ph)}px'>")
     x0 = prev[1] if prev else wx
     pop0 = (prev is None) or (prev[0] != sc["pose"])
     subs = ""
@@ -4148,13 +4207,14 @@ def scene_page(i, sc, beats, dur, prev, wolf_files, pose_dims, font_head, font_c
             subs += f"<div class='sub' data-t='{a:.3f}' data-e='{b:.3f}' style='visibility:hidden'>{esc(clean_display(txt))}</div>"
     gw, gh = int(WOLF_H * 1.7), int(WOLF_H * 1.35)
     css = (STAGE_CSS.replace("__W__", str(W)).replace("__H__", str(H)).replace("__FONT__", FONT)
-           .replace("__RENDER__", FONT_RENDERING).replace("__G__", str(GROUND)).replace("__SUBY__", str(GROUND + 120))
+           .replace("__RENDER__", FONT_RENDERING).replace("__G__", str(GROUND)).replace("__SUBY__", str(GROUND + 150))
            .replace("__GW__", str(gw)).replace("__GH__", str(gh)).replace("__GHW__", str(gw // 2))
-           .replace("__GT__", str(int(gh * 0.8))).replace("__ZS__", str(ZONE_SCALE)).replace("__ZOY__", str(ZONE_ORIGIN_Y)))
-    js = (STAGE_JS.replace("__DUR__", f"{dur:.3f}").replace("__EXIT__", str(EXIT_T))
+           .replace("__GT__", str(int(gh * 0.8))).replace("__ZS__", str(ZONE_SCALE)).replace("__ZOY__", str(ZONE_ORIGIN_Y))
+           .replace("__BRANDY__", str(GROUND + 78)))
+    js = (STAGE_JS.replace("__DUR__", f"{dur:.3f}").replace("__EXIT__", str(EXIT_T)).replace("__CAM__", str(CAM))
           .replace("__WOLF__", json.dumps({"x0": x0, "x1": wx, "pop0": pop0})))
     page = (f"<!doctype html><html lang='fa' dir='rtl'><head><meta charset='utf-8'>{font_head}<style>{font_css}{css}</style></head>"
-            f"<body><div class='bgglow'></div><div class='ground'></div><div class='zone'>{''.join(S.zone)}</div>{''.join(S.fixed)}"
+            f"<body><div class='bgglow'></div><div class='ground'></div><div class='brand'><span>{html.escape(BRAND_FA)}</span><span class='sep'>|</span><span class='en'>{html.escape(BRAND_EN)}</span></div><div class='zone'>{''.join(S.zone)}</div>{''.join(S.fixed)}"
             f"<div id='wolf'><div class='glow'></div><div class='m'>{''.join(imgs)}</div></div>{subs}"
             f"<script>{js}</script></body></html>")
     return page, S.sfx, (seq[-1][0], wx)
