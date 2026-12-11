@@ -1,8 +1,24 @@
-"""Automatic Telegram-to-Reels driver (v8 - Expressive Wolf & Dynamic Accent Edition).
+"""Telegram -> Wolf explainer Reels (v7, matches make_reel.py v7).
 
 Usage:
-  python bot.py poll   # receive text, structure into visual scenes, queue job
+  python bot.py poll   # receive text, edit it, direct a storyboard, queue the job
   python bot.py build  # render queued jobs and send them to Telegram
+
+Required environment variables: TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID, GEMINI_API_KEY (voice + director)
+Optional:
+  GEMINI_TEXT_MODEL=gemini-flash-latest   model that edits the text and directs the storyboard
+  QUOTA_PAUSE_MINUTES=60   how long building pauses after the Gemini voice quota ran out
+
+Pipeline per message
+  1. editor    -> spelling, punctuation, pronunciation marks (content is never shortened)
+  2. director  -> storyboard JSON: hook + scenes (layout, short title, sentences, wolf pose, diagram data).
+                  Gemini first, Pollinations as backup, a local rule-based director as the last resort.
+  3. guard     -> the narration must still contain the author's whole text and no invented numbers
+  4. make_reel.py -> black-stage explainer video with the wolf (voice = Gemini TTS, ONE request per reel)
+  5. Telegram  -> the video + a ready-to-paste caption
+
+Voice quota: when the Gemini free quota ends, make_reel.py stops and sends a Telegram notice; the job stays
+queued, building pauses (QUOTA_PAUSE_MINUTES) and resumes by itself after the quota resets or billing is enabled.
 """
 
 import json
@@ -12,123 +28,165 @@ import shutil
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
 
-from make_reel import EXIT_CONFIG, EXIT_QUOTA, UA, fix_persian, norm, strip_marks
+from make_reel import (EXIT_CONFIG, EXIT_QUOTA, ICONS, LAYOUTS, POSE_ORDER, UA, clip, fix_persian,
+                       heuristic_story, norm, normalize_story, sentences, story_text, strip_marks)
 
 TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
 CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
 API = f"https://api.telegram.org/bot{TOKEN}"
+GEMINI_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
+GEMINI_TEXT_MODEL = os.environ.get("GEMINI_TEXT_MODEL", "").strip() or "gemini-flash-latest"
 
 STATE = Path("state/offset.txt")
-PAUSE_FILE = Path("state/tts_pause_until.txt")
-HISTORY = Path("state/history")
+PAUSE_FILE = Path("state/tts_pause_until.txt")   # building is paused until this time (unix seconds)
+HISTORY = Path("state/history")        # icon history shared by all videos
 WORK = Path("work")
 FAILED = WORK / "failed"
 OUT = Path("out")
 
 MAX_TG_BYTES = 48 * 1024 * 1024
-MAX_TRIES = 3
+MAX_TRIES = 3                          # a broken job is moved to work/failed after this many runs
 QUOTA_PAUSE_MINUTES = int(os.environ.get("QUOTA_PAUSE_MINUTES", "60") or 60)
 
-VALID_VISUALS = {"compare", "checklist", "choice", "curve", "steps", "launch", "stat", "verdict"}
-VALID_WOLVES = {
-    "happy", "sad", "cry", "upset", "question",
-    "understand", "fear", "run", "choice", "suit", "none"
-}
-VALID_DIRS = {"up", "down", "left", "right", "up_left", "up_right", "none"}
-
-BASE_TAGS = ["#ریلز", "#آقای_استمرار", "#رشد_فردی"]
+BASE_TAGS = ["#ریلز", "#رشد_فردی", "#آموزش"]
 
 TAG_MAP = [
     (("نتورک", "شبکه سازی", "ارتباطات"), ["#نتورک_مارکتینگ", "#ارتباط_موثر"]),
+    (("پیگیری",), ["#پیگیری"]),
     (("تیمسازی", "تیم"), ["#تیم_سازی", "#کار_تیمی"]),
     (("رهبر", "لیدر", "مدیریت"), ["#رهبری", "#مدیریت"]),
-    (("انگیزه", "موفقیت", "هدف", "شکست", "اشتباه"), ["#موفقیت", "#انگیزشی"]),
-    (("پول", "درآمد", "ثروت", "سرمایه", "پس انداز", "هزینه"), ["#ثروت", "#مدیریت_مالی", "#هوش_مالی"]),
+    (("انگیزه", "موفقیت", "هدف", "شکست", "اشتباه"), ["#انگیزشی", "#موفقیت", "#انگیزه"]),
+    (("داستان",), ["#داستان"]),
+    (("کتاب", "مطالعه"), ["#کتاب", "#کتابخوانی"]),
+    (("اعتماد",), ["#اعتماد", "#اعتماد_به_نفس"]),
+    (("پول", "درآمد", "ثروت", "سرمایه", "پس انداز", "هزینه"), ["#ثروت", "#مدیریت_مالی", "#استقلال_مالی"]),
     (("کسب و کار", "کسبوکار", "فروش", "مشتری", "بازاریابی"), ["#کسب_و_کار", "#بازاریابی", "#فروش"]),
-    (("عادت", "استمرار", "تداوم", "پشتکار"), ["#استمرار", "#عادت", "#پشتکار"]),
-    (("تمرکز", "ذهن", "فکر", "ذهنیت"), ["#ذهنیت_رشد", "#تمرکز"]),
-    (("زمان", "وقت", "برنامه ریزی"), ["#برنامه_ریزی", "#مدیریت_زمان"]),
+    (("عادت", "استمرار", "تداوم", "پشتکار"), ["#عادت", "#استمرار", "#پشتکار"]),
+    (("تمرکز", "ذهن", "فکر", "ذهنیت"), ["#تمرکز", "#ذهن_قوی", "#ذهنیت_رشد"]),
+    (("زمان", "وقت", "برنامه ریزی"), ["#مدیریت_زمان", "#برنامه_ریزی"]),
+    (("هوش مصنوعی", "ربات", "تکنولوژی"), ["#هوش_مصنوعی", "#تکنولوژی"]),
+    (("ارز دیجیتال", "بیت کوین", "کریپتو", "ترید"), ["#ارز_دیجیتال", "#کریپتو"]),
 ]
 
 HELP = (
     "سلام! متن ریلز رو بفرست.\n\n"
-    "ربات متن رو به صحنه‌های متنوع تبدیل می‌کنه؛ با تیترهای کپسولی، رنگ‌های جذاب، "
-    "نمادهای تیک صحیح و ضربدر غلط، و شخصیت گرگ آقای استمرار با ری‌اکشن‌ها و اشاره‌های متنوع.\n\n"
-    "• متن ساده بفرست تا خودش صحنه‌بندی کنه.\n"
-    "• یا با قالب دقیق بنویس:\n"
-    "  # هوک ویدیو | برچسب\n"
-    "  [choice | question | up_right] انتخاب درست :: متن صحنه"
+    "متن ویرایش می‌شه، به صحنه‌های تصویری با دیاگرام و گرگ تقسیم می‌شه، "
+    "ویدیو رندر می‌شه و ویدیو + کپشن برات ارسال می‌شه.\n"
+    "نیازی به انتخاب دکمه یا تأیید دستی نیست.\n\n"
+    "نکته‌ها:\n"
+    "• اگه می‌خوای هوک رو خودت بنویسی، خط اول رو با # شروع کن: # هوک من\n"
+    "• اگه یه عدد یا آمار مهمی توی متنه، خودش به شکل عدد بزرگ و شمارنده نشون داده می‌شه.\n"
+    "• هر پاراگراف (با یک خط خالی) معمولاً یک صحنه می‌شه."
 )
 
-DIRECTOR_PROMPT = """تو کارگردان هنری و سناریونویس ریلزهای آموزشی و انگیزشی پیج «آقای استمرار» هستی.
-سبک ویدیو: پس‌زمینه مشکی مینیمال با دانه‌بندی و رنگ‌های تأکیدی جذاب و پویا، خط نقطه‌چین در پایین کادر، تیتر کپسولی در بالا، المان‌های گرافیکی و نمادهای تیک صحیح (✓) و ضربدر غلط (✕) در وسط، و شخصیت یک گرگ مینیمال با کلاه کپ در پایین کادر.
+# =========================================================
+# Prompts
+# =========================================================
 
-وظیفه تو: متن نویسنده را بدون حذف یا خلاصه کردن حتی یک جمله، نکته یا عدد، به صحنه‌های کوتاه (هر صحنه ۱ تا ۲ جمله کوتاه) تقسیم کن و برای هر صحنه گرافیک، حالت/ری‌اکشن گرگ و جهت اشاره گرگ را مشخص کن.
+NARRATION_GUIDE = """راهنمای گویندگی حرفه‌ای (صدای Gemini با لحن دوستانه و فارسی ایران):
+- جمله‌ها را کوتاه و قابل‌نفس‌گیری نگه دار؛ هر جمله ترجیحاً کمتر از ۱۸ کلمه.
+- ویرگول را دقیقاً جایی بگذار که گوینده باید مکث کوتاه کند؛ نقطه برای مکث کامل.
+- پرسش‌های بلاغی را با «؟» تمام کن.
+- عددها را به همان شکل ورودی (رقم) بنویس؛ سیستم خودش آن‌ها را برای صدا به حروف تبدیل می‌کند.
+- کلمات انگلیسی را همان‌طور که نویسنده نوشته نگه دار.
+- اعراب‌گذاری هدفمند: فقط برای واژه‌هایی که بدون آن احتمال خوانش اشتباه دارند
+  (کسره اضافه در ترکیب‌های مبهم، تشدید، همزه، واژه‌های هم‌نویسه). واژه‌های ساده را اعراب‌گذاری نکن
+  و هرگز اعراب حدسی نگذار."""
 
-قالب خروجی اجباری:
-خط اول:
-# هوک کوتاه و کنجکاوی‌برانگیز | موضوع
-سپس برای هر صحنه یک خط دقیقاً با این ساختار:
-[VISUAL | WOLF | DIR] تیتر کپسولی کوتاه :: متن کامل گفتار گوینده
-
-مقادیر مجاز VISUAL:
-- compare : مقایسه دو مفهوم کنار هم
-- checklist : لیست چند مورد با تیک صحیح و ضربدر غلط
-- choice : انتخاب بین دو گزینه یا مسیر (همراه با تیک و ضربدر)
-- verdict : تأیید یک کار درست (تیک) یا رد یک کار غلط (ضربدر)
-- curve : نمودار رشد یا تغییر در طول زمان
-- steps : حرکت قدم‌به‌قدم روی پله‌ها و مسیر
-- launch : شروع سریع، نسخه ۱ و ۲ و حرکت رو به جلو
-- stat : نمایش عدد، درصد یا قانون مهم
-
-مقادیر مجاز WOLF:
-- happy : خوشحال و پرانرژی
-- sad : غمگین
-- cry : گریه کردن (برای شکست سنگین یا حسرت)
-- upset : ناراحت، دلخور یا کلافه
-- question : سوالی و کنجکاو
-- understand : فهمیدن و روشن شدن موضوع (جرقه ایده)
-- fear : ترس و نگرانی
-- run : دویدن و سرعت عمل
-- choice : حالت دوراهی و انتخاب
-- suit : کت‌وشلوار رسمی و مطمئن (برای نتیجه و جمع‌بندی)
-- none : بدون گرگ (در حدود ۱۵ تا ۲۰ درصد صحنه‌ها برای تمرکز کامل روی نمودار یا مسیر)
-
-مقادیر مجاز DIR (جهت اشاره گرگ):
-- up : اشاره به بالا (تیتر یا عدد بالا)
-- down : اشاره به پایین (متن یا خط نقطه‌چین)
-- left : اشاره به چپ
-- right : اشاره به راست
-- up_left : اشاره به بالا-چپ
-- up_right : اشاره به بالا-راست
-- none : بدون اشاره خاص
+EDITOR_PROMPT = f"""تو ویراستار و کارگردان صدا برای متن‌های ریلز فارسی هستی. وظیفه تو بازنویسی یا خلاصه‌سازی نیست؛
+فقط باید همان متن نویسنده را برای خواندن صحیح، طبیعی و حرفه‌ای آماده کنی.
 
 قوانین قطعی:
-1. تمام محتوا، مثال‌ها، جمله‌ها و عددهای نویسنده را کامل حفظ کن.
-2. تیتر کپسولی حداکثر ۴ کلمه باشد.
-3. از نیم‌فاصله استفاده نکن (سیستم خودش تنظیم می‌کند).
-4. فقط خطوط قالب بالا را خروجی بده؛ هیچ توضیح اضافه ننویس.
+۱. هیچ جمله، مثال، توضیح، دلیل، نکته، نتیجه‌گیری یا عددی را حذف نکن؛ چیزی اضافه نکن؛ ترتیب را حفظ کن.
+۲. غلط‌های املایی و تایپی را اصلاح کن، کلمات را با مترادف عوض نکن.
+۳. از نیم‌فاصله استفاده نکن؛ فاصله معمولی به کار ببر.
+۴. پاراگراف‌بندی نویسنده را حفظ کن.
+
+{NARRATION_GUIDE}
+
+فقط متن نهایی را خروجی بده. بدون توضیح، بدون Markdown، بدون عنوان."""
+
+ICON_NAMES = ("brain wallet coins banknote chart_bar chart_down growth rocket target trophy medal crown key lock shield "
+              "bulb book grad_cap clock time hourglass calendar stopwatch people handshake chat megaphone phone laptop "
+              "heart fire lightning mountain stairs road compass flag door puzzle scales gear tools home shop cart "
+              "piggy bank card price_tag percent gold_bar diamond sprout tree sun moon sleep coffee dumbbell runner "
+              "warning stop_sign question exclamation check cross infinity repeat thumbs_up smile sad eye ear mask")
+
+DIRECTOR_PROMPT = f"""تو کارگردان ویدیوهای آموزشی کوتاه فارسی (ریلز) هستی.
+سبک ویدیو: صحنه مشکی، دیاگرام‌های خطی ساده و سفید، یک تیتر کپسولی کوتاه بالای هر صحنه، و یک شخصیت گرگ
+با کت‌وشلوار مشکی که پایین صحنه روی خط زمین ایستاده و واکنش نشان می‌دهد. هر صحنه یک مفهوم را با یک دیاگرام
+ساده نشان می‌دهد و اجزای دیاگرام دقیقاً هم‌زمان با جمله‌ای که گوینده می‌گوید ظاهر می‌شوند.
+
+وظیفه: متن نویسنده را به صحنه‌های تصویری تبدیل کن و فقط یک JSON معتبر خروجی بده.
+
+قوانین قطعی:
+۱. روایت دست‌نخورده: همه جمله‌های متن نویسنده، به همان ترتیب و با همان کلمات (و همان اعراب‌ها)، در آرایه‌های "say"
+   بیایند. هیچ جمله‌ای را حذف، خلاصه یا اضافه نکن. هر جمله را با . یا ؟ یا ! تمام کن.
+۲. هر صحنه ۱ تا ۳ جمله دارد. برای هر ۱۲ تا ۳۰ کلمه یک صحنه بساز (معمولاً ۶ تا ۱۲ صحنه).
+۳. "hook": یک جمله جذاب و کوتاه (۴ تا ۱۰ کلمه) که فقط از محتوای همین متن ساخته شده و بیننده را نگه می‌دارد.
+   "hl": یک کلمه کلیدی از همان هوک. هوک در "say" تکرار نمی‌شود.
+۴. "title": عنوان کوتاه صحنه (۲ تا ۴ کلمه، از کلمات خود متن).
+۵. تنوع: دو صحنه پشت‌سرهم layout یکسان نداشته باشند و در ویدیوهای بلند حداقل ۵ layout مختلف استفاده شود.
+   دیاگرام را بر اساس معنای صحنه انتخاب کن (مقایسه ← compare، فهرست/اشتباه‌ها ← checklist، عدد مهم ← bigstat،
+   رشد/افت/روند ← graph، مراحل ← steps، مقایسه مقدار ← bars، جمله کلیدی/قانون ← quote، واکنش مردم ← crowd،
+   زمان‌بندی ← timeline، چرخه/عادت ← loop، مفهوم کلی ← icon).
+۵.۱. برچسب‌ها کوتاه باشند (حداکثر ۳ کلمه). عدد یا آمار فقط اگر در متن نویسنده هست؛ هرگز آمار جدید نساز.
+۶. "pose" حالت گرگ است، یکی از: {" ".join(POSE_ORDER)}
+   (wave سلام، thumbs تأیید، present توضیح دادن، think فکر، celebrate جشن، watch ساعت/زمان، panic نگرانی،
+   secret رازگویی، laugh خنده، idea ایده، smug اعتمادبه‌نفس، shock شوک، coffee استراحت، tip نکته، skeptic تردید، love قدردانی).
+   حالت را با احساس صحنه هماهنگ کن و تکراری پشت‌سرهم نذار.
+۷. "icon" (اختیاری) یکی از: {ICON_NAMES}  (اگر مطمئن نیستی ننویس؛ سیستم خودش انتخاب می‌کند).
+
+layoutها و فیلدهای data (فقط فیلدهای لازم را بنویس):
+- compare: {{"items":[{{"label":"باهوش‌ترین","value":"۱۶۰","icon":"brain"}}, ... ۲ یا ۳ مورد]}}
+- checklist: {{"heading":"چی اشتباه پیش رفت؟","rows":[{{"text":"ثروتمند","mark":"cross"}},{{"text":"پرتلاش","mark":"check"}}]}}  (mark: check|cross|none)
+- bigstat: {{"value":"۹۹۹٬۰۰۰ تومان","caption":"هزینه اشتباه","icon":"coins"}}  (value عدد اصلی صحنه با واحد)
+- graph: {{"curve":"up|flat|down|wave","end_text":"+۷۶۲","x_label":"زمان","y_label":"نتیجه","tags":["شانس آوردی!"]}}
+- steps: {{"steps":["شروع","ادامه","نتیجه"]}}  (۲ تا ۵ مرحله)
+- bars: {{"bars":[{{"label":"هر روز","value":37,"text":"۳۷ برابر","hot":true}},{{"label":"هیچ‌وقت","value":1,"text":"۱ برابر"}}]}}
+- quote: {{"text":"اول عمل کن، بعد بفهم","sub":"از قبل معلوم نیست","icon":"bulb"}}
+- crowd: {{"text":"همه مطمئن بودن","people":[{{"tag":"عمرا!","label":"بقیه"}},{{"tag":"","label":"تو","hero":true}}]}}  (۱ تا ۴ نفر)
+- timeline: {{"points":[{{"label":"روز ۱","sub":"سخته"}},{{"label":"ماه ۱","sub":"عادت"}}]}}  (۲ تا ۵ نقطه)
+- loop: {{"nodes":["نشانه","عمل","پاداش"],"icon":"repeat"}}  (۲ تا ۴ گره)
+- icon: {{"icon":"compass","label":"مسیر درست","sub":"آهسته ولی پیوسته"}}
+
+{NARRATION_GUIDE}
+
+قالب خروجی (فقط JSON، بدون توضیح و بدون ```):
+{{"hook":"...","hl":"...","tag":"آموزشی","scenes":[
+ {{"layout":"compare","title":"...","say":["جمله اول.","جمله دوم."],"pose":"present","data":{{...}}}},
+ ...
+]}}
 """
 
-CAPTION_PROMPT = """برای یک ریلز فارسی پیج «آقای استمرار (Mr.Continuity)» کپشن حرفه‌ای بنویس.
+CAPTION_PROMPT = """برای یک ریلز فارسی کپشن حرفه‌ای اینستاگرام بنویس.
 ساختار:
-۱) خط اول: هوک کنجکاوی‌برانگیز (حداکثر ۱۲ کلمه).
-۲) دو تا سه جمله کوتاه و ارزشمند درباره پیام اصلی ویدیو.
-۳) یک سؤال یا دعوت به اقدام کوتاه برای کامنت و ذخیره.
-۴) یک خط خالی و ۷ تا ۸ هشتگ فارسی مرتبط با زیرخط.
-حداکثر دو ایموجی، بدون اعراب، خروجی فقط خود کپشن.
+۱) خط اول: هوک کنجکاوی‌برانگیز، حداکثر ۱۲ کلمه، بدون تکرار عین هوک ویدیو.
+۲) دو تا سه جمله توصیف مفهومی ارزشمند با کلمات کلیدی موضوع (بدون کپی کردن جمله‌های متن).
+۳) یک دعوت به اقدام مشخص که کامنت یا ذخیره یا ارسال برای دوست را بخواهد
+   (مثلاً یک سؤال کوتاه که بیننده بخواهد جواب بدهد).
+۴) یک خط خالی و بعد ۷ تا ۸ هشتگ فارسی مرتبط؛ ترکیبی از هشتگ پرجستجو و هشتگ تخصصی،
+   با زیرخط بین کلمات.
+حداکثر دو ایموجی، بدون اعراب، لحن صمیمی و حرفه‌ای. خروجی فقط خود کپشن.
 """
 
+
+# =========================================================
+# Telegram API / voice quota pause (unchanged from v6)
+# =========================================================
 
 def api(method, **params):
     data = urllib.parse.urlencode(params).encode()
     req = urllib.request.Request(f"{API}/{method}", data=data)
+
     with urllib.request.urlopen(req, timeout=60) as response:
         result = json.loads(response.read().decode("utf-8"))
+
     if not result.get("ok"):
         raise RuntimeError(f"Telegram API error in {method}: {result}")
     return result
@@ -182,235 +240,9 @@ def is_paused():
 
 
 def pause_building():
+    """Stop retrying for a while: the voice quota is used up (or the key is wrong)."""
     PAUSE_FILE.parent.mkdir(parents=True, exist_ok=True)
     PAUSE_FILE.write_text(str(time.time() + QUOTA_PAUSE_MINUTES * 60), encoding="utf-8")
-
-
-def llm(system, user, temperature=0.35, attempts=2):
-    payload = json.dumps({
-        "model": "openai",
-        "temperature": temperature,
-        "messages": [{"role": "system", "content": system},
-                     {"role": "user", "content": user}],
-    }).encode()
-    urls = ("https://text.pollinations.ai/openai",
-            "https://gen.pollinations.ai/v1/chat/completions")
-    for attempt in range(attempts):
-        for url in urls:
-            try:
-                req = urllib.request.Request(
-                    url, data=payload,
-                    headers={"Content-Type": "application/json", "User-Agent": UA})
-                with urllib.request.urlopen(req, timeout=75) as response:
-                    data = json.loads(response.read().decode("utf-8"))
-                result = (data["choices"][0]["message"]["content"] or "").strip()
-                if result:
-                    return result
-            except Exception as exc:
-                print("AI service failed:", url.split("/")[2], type(exc).__name__)
-        if attempt + 1 < attempts:
-            time.sleep(3 * (attempt + 1))
-    return None
-
-
-def sentences_of(text):
-    parts = re.split(r"(?<=[.!؟?…])\s+", " ".join(text.split()))
-    return [p.strip() for p in parts if p.strip()]
-
-
-def ensure_end(line):
-    line = line.rstrip()
-    return line if not line or re.search(r"[.!؟?…؛:،,]$", line) else line + "."
-
-
-def infer_wolf_and_dir(body):
-    t = norm(body)
-    if any(k in t for k in ("گریه", "اشک", "حسرت")):
-        return "cry", "down"
-    if any(k in t for k in ("غم", "ناامید", "از دست")):
-        return "sad", "down"
-    if any(k in t for k in ("ناراحت", "عصبانی", "کلافه", "غلط", "اشتباه")):
-        return "upset", "up"
-    if "؟" in body or any(k in t for k in ("چرا", "چطور", "مگه", "آیا", "سوال")):
-        return "question", "up"
-    if any(k in t for k in ("فهمید", "متوجه", "راز", "نکته", "ایده")):
-        return "understand", "up_right"
-    if any(k in t for k in ("ترس", "میترس", "نگران", "ریسک")):
-        return "fear", "left"
-    if any(k in t for k in ("سریع", "سرعت", "حرکت", "شروع", "اقدام")):
-        return "run", "right"
-    if any(k in t for k in ("انتخاب", "تصمیم", "گزینه", "دوراهی")):
-        return "choice", "up_left"
-    if any(k in t for k in ("خوشحال", "موفق", "عالی", "پیروز", "نتیجه")):
-        return "happy", "up"
-    return "suit", "none"
-
-
-def polish_script(script):
-    out = []
-    for raw in script.splitlines():
-        line = raw.strip()
-        if not line:
-            continue
-        if line.startswith("#"):
-            out.append(fix_persian(line))
-            continue
-
-        vis, wlf, pdir = "stat", "happy", "up"
-        m = re.match(r"^\[([^\]]+)\]\s*(.*)$", line)
-        if m:
-            parts = [p.strip().lower() for p in m.group(1).split("|")]
-            if parts and parts[0] in VALID_VISUALS:
-                vis = parts[0]
-            if len(parts) > 1 and parts[1] in VALID_WOLVES:
-                wlf = parts[1]
-            if len(parts) > 2 and parts[2] in VALID_DIRS:
-                pdir = parts[2]
-            line = m.group(2).strip()
-
-        if "::" in line:
-            title, body = [x.strip() for x in line.split("::", 1)]
-        else:
-            words_list = fix_persian(line).split()
-            title = " ".join(words_list[:3])
-            body = line
-
-        if not m:
-            wlf, pdir = infer_wolf_and_dir(body)
-
-        out.append(f"[{vis} | {wlf} | {pdir}] {fix_persian(title)} :: {ensure_end(fix_persian(body))}")
-    return "\n".join(out) + "\n"
-
-
-def auto_format(text):
-    lines = [l.strip() for l in text.splitlines() if l.strip()]
-    if not lines:
-        return ""
-    if any(l.startswith("#") for l in lines):
-        return polish_script("\n".join(lines))
-
-    paragraphs = [" ".join(p.split()) for p in re.split(r"\n\s*\n", text.strip()) if p.strip()]
-    first = sentences_of(paragraphs[0]) or [paragraphs[0]]
-    hook = first[0]
-
-    raw_scenes = []
-    if len(paragraphs) > 1:
-        rest = " ".join(first[1:]).strip()
-        raw_scenes = ([rest] if rest else []) + paragraphs[1:]
-    else:
-        pool, cur = first[1:] or first, []
-        for s in pool:
-            if cur and (len(cur) >= 2 or len(" ".join(cur + [s])) > 130):
-                raw_scenes.append(" ".join(cur))
-                cur = []
-            cur.append(s)
-        if cur:
-            raw_scenes.append(" ".join(cur))
-    if not raw_scenes:
-        raw_scenes = [" ".join(paragraphs)]
-
-    vis_cycle = ["compare", "choice", "checklist", "steps", "verdict", "launch", "curve", "stat"]
-    formatted = [f"# {hook.rstrip('.،')} | آموزشی"]
-    for idx, sc in enumerate(raw_scenes):
-        if "::" in sc:
-            formatted.append(sc)
-        else:
-            vis = vis_cycle[idx % len(vis_cycle)]
-            wlf, pdir = infer_wolf_and_dir(sc)
-            if idx % 5 == 4:
-                wlf = "none"
-            title = " ".join(sc.split()[:3]).rstrip(".،؟!")
-            formatted.append(f"[{vis} | {wlf} | {pdir}] {title} :: {sc}")
-    return polish_script("\n".join(formatted))
-
-
-def clean_script(output):
-    if not output:
-        return None
-    output = output.replace("```", "").replace("**", "").strip()
-    lines = output.splitlines()
-    for index, line in enumerate(lines):
-        if line.strip().startswith("#"):
-            return "\n".join(x.rstrip() for x in lines[index:] if x.strip())
-    return None
-
-
-def valid_script(script):
-    lines = [l.strip() for l in script.splitlines() if l.strip()]
-    if len(lines) < 2 or not lines[0].startswith("#"):
-        return False
-    letters = [c for c in script if c.isalpha()]
-    if not letters:
-        return False
-    persian = sum("\u0600" <= c <= "\u06ff" for c in letters)
-    return persian / len(letters) > 0.55 and len(strip_marks(script).split()) >= 12
-
-
-def digits(script):
-    table = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
-    return set(re.findall(r"[0-9]+", script.translate(table)))
-
-
-def words(text):
-    return len(re.findall(r"\S+", text))
-
-
-def hook_and_scenes(script):
-    hook, tag, scenes = "", "", []
-    for line in script.splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        if line.startswith("#") and not hook:
-            body = line.lstrip("#").strip()
-            hook, _, tag = [x.strip() for x in body.partition("|")]
-        else:
-            scenes.append(line)
-    return hook, tag, scenes
-
-
-def improve(text):
-    draft = clean_script(llm(DIRECTOR_PROMPT, "متن نویسنده:\n" + text, 0.30))
-    if not draft or not valid_script(draft) or not digits(draft).issubset(digits(text)):
-        return None
-    source_words = words(text)
-    if source_words >= 25 and words(draft) < source_words * 0.85:
-        return None
-    return polish_script(draft)
-
-
-def script_parts(job_text):
-    hook, _, lines = hook_and_scenes(job_text)
-    scenes = []
-    for l in lines:
-        l = re.sub(r"^\[[^\]]+\]\s*", "", l)
-        scenes.append(l.split("::", 1)[1].strip() if "::" in l else l)
-    return strip_marks(hook), [strip_marks(item) for item in scenes]
-
-
-def fallback_caption(job_text):
-    hook, _ = script_parts(job_text)
-    normalized = norm(job_text)
-    tags = []
-    for keys, hashtags in TAG_MAP:
-        if any(norm(key) in normalized for key in keys):
-            tags.extend(t for t in hashtags if t not in tags)
-    tags = (tags + BASE_TAGS)[:8]
-    return (f"{hook}\n\n"
-            "📌 ذخیره کن تا یادت نره و برای دوستت هم بفرست.\n"
-            "💬 نظرت چیه؟ تو کامنت بنویس 👇\n\n" + " ".join(tags))
-
-
-def make_caption(job_text):
-    hook, scenes = script_parts(job_text)
-    output = llm(CAPTION_PROMPT, hook + "\n" + "\n".join(scenes), 0.6)
-    if output:
-        output = strip_marks(output.replace("```", "").replace("**", "").strip())
-        letters = [c for c in output if c.isalpha()]
-        persian = sum("\u0600" <= c <= "\u06ff" for c in letters)
-        if letters and persian / len(letters) > 0.6 and 80 <= len(output) <= 2000 and "#" in output:
-            return output
-    return fallback_caption(job_text)
 
 
 def read_offset():
@@ -420,66 +252,27 @@ def read_offset():
         return 0
 
 
-def save_job(update_id, script):
-    WORK.mkdir(parents=True, exist_ok=True)
-    path = WORK / f"job_{update_id}.txt"
-    if not path.exists():
-        path.write_text(script, encoding="utf-8")
-    return path
-
-
-def on_text(message, update_id):
-    text = (message.get("text") or "").strip()
-    reply_to = ({"reply_to_message_id": message["message_id"]}
-                if message.get("message_id") else {})
-
-    if not text:
-        say("فقط پیام متنی رو می‌فهمم. متن ریلز رو بفرست.", **reply_to)
-        return 0
-
-    command = text.split(maxsplit=1)[0].split("@")[0].lower()
-    if command in ("/start", "/help"):
-        say(HELP, **reply_to)
-        return 0
-    if text.startswith("/"):
-        say("این دستور رو نمی‌شناسم. /help رو بزن.", **reply_to)
-        return 0
-
-    say("🐺 متنت دریافت شد؛ دارم صحنه‌ها، رنگ‌ها و ری‌اکشن‌های گرگ آقای استمرار رو می‌سازم...", **reply_to)
-    if is_paused():
-        say("⏸ تولید صدا فعلاً متوقفه (سهمیه‌ی Gemini تموم شده). متنت تو صف می‌مونه.")
-
-    try:
-        edited = improve(text)
-    except Exception as exc:
-        print("Text editing error:", type(exc).__name__)
-        edited = None
-
-    script = edited if edited else auto_format(text)
-    if not script.strip():
-        say("نتونستم متن رو آماده کنم. لطفاً متن رو دوباره بفرست.", **reply_to)
-        return 0
-
-    save_job(update_id, script)
-    print(f"JOB_CREATED: job_{update_id}.txt")
-    return 1
-
-
 def poll():
     if not TOKEN or not CHAT_ID:
         sys.exit("Missing TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID secret.")
+
     offset = read_offset()
     result = api("getUpdates", offset=offset, timeout=0,
                  allowed_updates=json.dumps(["message"]))
+
     new_offset, jobs = offset, 0
 
     for update in result.get("result", []):
         new_offset = max(new_offset, update["update_id"] + 1)
         message = update.get("message") or {}
+
         if str(message.get("chat", {}).get("id")) != CHAT_ID:
             continue
+
+        # bot messages and non-text messages are ignored
         if message.get("from", {}).get("is_bot") or not message.get("text"):
             continue
+
         jobs += on_text(message, update["update_id"])
 
     if new_offset != offset:
@@ -488,12 +281,14 @@ def poll():
 
     set_output("jobs", jobs)
     set_output("changed", "true" if new_offset != offset else "false")
+    # while paused the workflow skips the heavy install/build steps (saves Actions minutes)
     set_output("paused", "true" if is_paused() else "false")
 
 
 def shrink_if_needed(path):
     if path.stat().st_size <= MAX_TG_BYTES:
         return path
+
     small = path.with_name("reel_small.mp4")
     for crf, scale in (("27", None), ("30", "720:-2")):
         cmd = ["ffmpeg", "-y", "-i", str(path)]
@@ -505,18 +300,6 @@ def shrink_if_needed(path):
         if result.returncode == 0 and small.exists() and small.stat().st_size <= MAX_TG_BYTES:
             return small
     return path
-
-
-def send_results(job, video):
-    video = shrink_if_needed(video)
-    ok = curl_send("sendVideo", "video", video,
-                   ["-F", "supports_streaming=true", "-F", "width=1080", "-F", "height=1920"])
-    if not ok:
-        say("⚠️ ویدیو ساخته شد ولی ارسالش به تلگرام ناموفق بود.\n" + run_url())
-        return False
-    say("کپشن پیشنهادی (برای کپی):")
-    say(make_caption(job.read_text(encoding="utf-8")))
-    return True
 
 
 def tries_path(job):
@@ -533,44 +316,332 @@ def bump_tries(job):
 
 
 def give_up_if_needed(job):
+    """After MAX_TRIES failed runs the job is parked in work/failed (no endless error messages)."""
     n = bump_tries(job)
     if n >= MAX_TRIES:
         shutil.move(str(job), str(FAILED / job.name))
         tries_path(job).unlink(missing_ok=True)
-        say(f"⛔ ساخت {job.name} بعد از {MAX_TRIES} تلاش ناموفق بود.\n" + run_url())
+        say(f"⛔ ساخت {job.name} بعد از {MAX_TRIES} تلاش ناموفق بود و کنار گذاشته شد.\n"
+            "متن رو (کوتاه‌تر یا ساده‌تر) دوباره بفرست.\n" + run_url())
         return True
     return False
 
+
+# =========================================================
+# AI connection: Gemini (JSON mode) first, Pollinations as backup
+# =========================================================
+
+def _gemini_text(system, user, temperature, want_json):
+    if not GEMINI_KEY:
+        return None
+    gen = {"temperature": temperature}
+    if want_json:
+        gen["responseMimeType"] = "application/json"
+    payload = json.dumps({
+        "systemInstruction": {"parts": [{"text": system}]},
+        "contents": [{"role": "user", "parts": [{"text": user}]}],
+        "generationConfig": gen,
+    }).encode()
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_TEXT_MODEL}:generateContent"
+    try:
+        req = urllib.request.Request(url, data=payload, headers={
+            "Content-Type": "application/json", "x-goog-api-key": GEMINI_KEY, "User-Agent": UA})
+        with urllib.request.urlopen(req, timeout=120) as response:
+            data = json.loads(response.read().decode("utf-8"))
+        parts = data["candidates"][0]["content"]["parts"]
+        text = "".join(p.get("text", "") for p in parts).strip()
+        return text or None
+    except urllib.error.HTTPError as exc:
+        print("Gemini text failed: HTTP", exc.code)
+    except Exception as exc:
+        print("Gemini text failed:", type(exc).__name__)
+    return None
+
+
+def llm(system, user, temperature=0.3, attempts=2, want_json=False):
+    out = _gemini_text(system, user, temperature, want_json)
+    if out:
+        return out
+
+    payload = json.dumps({
+        "model": "openai",
+        "temperature": temperature,
+        "messages": [{"role": "system", "content": system},
+                     {"role": "user", "content": user}],
+    }).encode()
+
+    urls = ("https://text.pollinations.ai/openai",
+            "https://gen.pollinations.ai/v1/chat/completions")
+
+    for attempt in range(attempts):
+        for url in urls:
+            try:
+                req = urllib.request.Request(
+                    url, data=payload,
+                    headers={"Content-Type": "application/json", "User-Agent": UA})
+                with urllib.request.urlopen(req, timeout=90) as response:
+                    data = json.loads(response.read().decode("utf-8"))
+                result = (data["choices"][0]["message"]["content"] or "").strip()
+                if result:
+                    return result
+            except Exception as exc:
+                print("AI service failed:", url.split("/")[2], type(exc).__name__)
+        if attempt + 1 < attempts:
+            time.sleep(3 * (attempt + 1))
+    return None
+
+
+# =========================================================
+# Script helpers
+# =========================================================
+
+def words(text):
+    return len(re.findall(r"\S+", strip_marks(text)))
+
+
+def digits(text):
+    table = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
+    return set(re.findall(r"[0-9]+", text.translate(table)))
+
+
+def persian_ratio(text):
+    letters = [c for c in text if c.isalpha()]
+    if not letters:
+        return 0.0
+    return sum("\u0600" <= c <= "\u06ff" for c in letters) / len(letters)
+
+
+def split_author_hook(text):
+    """'# my hook' as the first line = the author's own hook. Returns (hook, rest of the text)."""
+    lines = text.strip().splitlines()
+    if lines and lines[0].strip().startswith("#"):
+        hook = lines[0].lstrip("#").split("|")[0].strip()
+        return hook, "\n".join(lines[1:]).strip()
+    return "", text.strip()
+
+
+def edit_text(text):
+    """Spelling + pronunciation marks, content untouched. Falls back to the author's text."""
+    out = llm(EDITOR_PROMPT, "متن نویسنده:\n" + text, 0.2)
+    if not out:
+        return text
+    out = out.replace("```", "").replace("**", "").strip()
+    src_words = words(text)
+    if (persian_ratio(out) < 0.6 or not digits(out).issubset(digits(text))
+            or (src_words >= 25 and words(out) < src_words * 0.9)):
+        print("Editor output rejected; using the author's text.")
+        return text
+    return out
+
+
+def parse_json(raw):
+    if not raw:
+        return None
+    raw = raw.replace("```json", "").replace("```", "").strip()
+    start, end = raw.find("{"), raw.rfind("}")
+    if start < 0 or end <= start:
+        return None
+    try:
+        return json.loads(raw[start:end + 1])
+    except ValueError:
+        return None
+
+
+def story_ok(raw, source_text):
+    """Validate the director's storyboard: usable scenes, whole text kept, no invented numbers."""
+    try:
+        story = normalize_story(raw)
+    except Exception as exc:
+        print("Storyboard rejected:", type(exc).__name__, str(exc)[:120])
+        return False
+    narration = story_text(story)
+    src_words = words(source_text)
+    if src_words >= 20 and words(narration) < src_words * 0.88:
+        print(f"Storyboard rejected: narration too short ({words(narration)}/{src_words} words).")
+        return False
+    if words(narration) > src_words * 1.25 + 8:
+        print("Storyboard rejected: narration grew.")
+        return False
+    allowed = digits(source_text)
+    used = digits(narration)
+    for sc in story["scenes"][1:-1]:
+        used |= digits(json.dumps(sc["d"], ensure_ascii=False))
+    if not used.issubset(allowed | {"1", "2", "3", "4", "5"}):
+        print("Storyboard rejected: invented numbers", sorted(used - allowed))
+        return False
+    return True
+
+
+def direct(text, author_hook=""):
+    """Text -> storyboard dict (AI director with two tries, local director as last resort)."""
+    for attempt, temp in enumerate((0.35, 0.15)):
+        raw = parse_json(llm(DIRECTOR_PROMPT, "متن نویسنده:\n" + text, temp, want_json=True))
+        if raw and story_ok(raw, text):
+            if author_hook:
+                raw["hook"] = author_hook
+            return raw
+        print(f"Director attempt {attempt + 1} failed.")
+    print("Using the local rule-based director.")
+    return heuristic_story(text, author_hook)
+
+
+# =========================================================
+# Caption helpers
+# =========================================================
+
+def story_parts(story):
+    return strip_marks(story.get("hook", "")), strip_marks(story_text(normalize_story(story)))
+
+
+def fallback_caption(story):
+    hook, body = story_parts(story)
+    normalized = norm(hook + " " + body)
+    tags = []
+    for keys, hashtags in TAG_MAP:
+        if any(norm(key) in normalized for key in keys):
+            tags.extend(t for t in hashtags if t not in tags)
+    tags = (tags + BASE_TAGS)[:8]
+
+    return (f"{hook}\n\n"
+            "📌 ذخیره کن و برای دوستت بفرست.\n"
+            "💬 نظرت رو بنویس 👇\n\n" + " ".join(tags))
+
+
+def make_caption(story):
+    hook, body = story_parts(story)
+    output = llm(CAPTION_PROMPT, hook + "\n" + body, 0.6)
+
+    if output:
+        output = strip_marks(output.replace("```", "").replace("**", "").strip())
+        if persian_ratio(output) > 0.6 and 80 <= len(output) <= 2000 and "#" in output:
+            return output
+
+    return fallback_caption(story)
+
+
+# =========================================================
+# Queue and Telegram message processing
+# =========================================================
+
+def save_job(update_id, story):
+    WORK.mkdir(parents=True, exist_ok=True)
+    path = WORK / f"job_{update_id}.json"
+    if not path.exists():
+        path.write_text(json.dumps(story, ensure_ascii=False, indent=1), encoding="utf-8")
+    return path
+
+
+def on_text(message, update_id):
+    text = (message.get("text") or "").strip()
+    reply_to = ({"reply_to_message_id": message["message_id"]}
+                if message.get("message_id") else {})
+
+    if not text:
+        say("فقط پیام متنی رو می‌فهمم. متن ریلز رو بفرست.", **reply_to)
+        return 0
+
+    command = text.split(maxsplit=1)[0].split("@")[0].lower()
+
+    if command in ("/start", "/help"):
+        say(HELP, **reply_to)
+        return 0
+
+    if text.startswith("/"):
+        say("این دستور رو نمی‌شناسم. /help رو بزن.", **reply_to)
+        return 0
+
+    say("متنت دریافت شد؛ دارم ویرایشش می‌کنم، صحنه‌ها رو طراحی می‌کنم و ویدیو رو آماده می‌کنم.", **reply_to)
+    if is_paused():
+        say("⏸ تولید صدا فعلاً متوقفه (سهمیه‌ی Gemini تموم شده). متنت تو صف می‌مونه و "
+            "بعد از آزاد شدن سهمیه یا فعال شدن پرداخت خودکار ساخته می‌شه.")
+
+    author_hook, body = split_author_hook(text)
+    if not body.strip():
+        say("متن بعد از هوک خالیه. لطفاً متن کامل رو بفرست.", **reply_to)
+        return 0
+
+    try:
+        edited = edit_text(body)
+    except Exception as exc:
+        print("Text editing error:", type(exc).__name__)
+        edited = body
+
+    try:
+        story = direct(edited, author_hook)
+    except Exception as exc:
+        print("Director error:", type(exc).__name__, str(exc)[:200])
+        story = heuristic_story(edited, author_hook)
+
+    try:
+        normalize_story(story)
+    except Exception:
+        say("نتونستم متن رو به صحنه تبدیل کنم. لطفاً متن رو دوباره (کمی ساده‌تر) بفرست.", **reply_to)
+        return 0
+
+    story["source"] = text
+    save_job(update_id, story)
+    print(f"JOB_CREATED: job_{update_id}.json")
+    return 1
+
+
+
+
+# =========================================================
+# Video size and upload
+# =========================================================
+
+def send_results(job, video):
+    video = shrink_if_needed(video)
+
+    ok = curl_send("sendVideo", "video", video,
+                   ["-F", "supports_streaming=true", "-F", "width=1080", "-F", "height=1920"])
+    if not ok:
+        say("⚠️ ویدیو ساخته شد ولی ارسالش به تلگرام ناموفق بود.\n" + run_url())
+        return False
+
+    say("کپشن پیشنهادی (برای کپی):")
+    say(make_caption(json.loads(job.read_text(encoding="utf-8"))))
+    return True
+
+
+# =========================================================
+# Video build
+# =========================================================
 
 def build():
     WORK.mkdir(parents=True, exist_ok=True)
     FAILED.mkdir(parents=True, exist_ok=True)
     HISTORY.mkdir(parents=True, exist_ok=True)
 
-    jobs = sorted(WORK.glob("job_*.txt"))
+    jobs = sorted(WORK.glob("job_*.json"))
     if not jobs:
         print("NO_PENDING_JOBS")
         return
 
     if is_paused():
         minutes = max(int((paused_until() - time.time()) / 60), 1)
-        print(f"TTS_PAUSED: about {minutes} min left.")
+        print(f"TTS_PAUSED: voice quota/key problem, jobs stay queued (about {minutes} min left).")
         return
 
     env = {**os.environ, "REEL_HISTORY_DIR": str(HISTORY)}
+
     for job in jobs:
         out = OUT / job.stem / "reel.mp4"
         out.parent.mkdir(parents=True, exist_ok=True)
+
         try:
             result = subprocess.run(
                 [sys.executable, "make_reel.py", str(job), str(out)],
-                capture_output=True, text=True, timeout=2400, env=env)
+                capture_output=True, text=True, timeout=3000, env=env)
+
             log = (result.stdout or "") + "\n" + (result.stderr or "")
             print(log[-4000:])
 
+            # voice quota used up / key problem: make_reel.py already sent the Telegram notice.
+            # The job stays queued (no failed try is counted) and building pauses for a while.
             if result.returncode in (EXIT_QUOTA, EXIT_CONFIG):
                 pause_building()
-                print("TTS_STOPPED: building paused.")
+                print("TTS_STOPPED: building paused, job stays queued.")
                 break
 
             if result.returncode != 0 or not out.exists() or out.stat().st_size == 0:
@@ -585,11 +656,16 @@ def build():
                 tries_path(job).unlink(missing_ok=True)
             else:
                 give_up_if_needed(job)
+
         except Exception as exc:
             print("BUILD_ERROR:", type(exc).__name__, str(exc)[:500])
             if not give_up_if_needed(job):
                 say("❌ هنگام ساخت یا ارسال ویدیو خطا رخ داد.\n" + run_url())
 
+
+# =========================================================
+# Main
+# =========================================================
 
 if __name__ == "__main__":
     commands = {"poll": poll, "build": build}
