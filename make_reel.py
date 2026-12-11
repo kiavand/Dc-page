@@ -890,11 +890,11 @@ async def build(hook, scenes, d, dst):
         "-i", str(sfx_wav),
         "-i", str(bed_wav),
         "-filter_complex",
-        f"[1:a]aresample=48000,highpass=f=85,acompressor=threshold=-18dB:ratio=3[v];"
+        f"[1:a]aresample=48000,highpass=f=85,acompressor=threshold=-18dB:ratio=3,asplit=2[vx][vx_sc];"
         f"[2:a]volume={SFX_VOLUME}[s];"
         f"[3:a]volume={BED_VOLUME}[b];"
-        f"[b][v]sidechaincompress=threshold=0.02:ratio=6:attack=20:release=250[bd];"
-        f"[v][s][bd]amix=inputs=3:duration=first:dropout_transition=2[a]",
+        f"[b][vx_sc]sidechaincompress=threshold=0.02:ratio=6:attack=20:release=250[bd];"
+        f"[vx][s][bd]amix=inputs=3:duration=first:dropout_transition=2[a]",
         "-map", "0:v", "-map", "[a]",
         "-c:v", "libx264", "-crf", str(CRF_FINAL), "-preset", PRESET_FINAL, "-pix_fmt", "yuv420p",
         "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", str(dst)
