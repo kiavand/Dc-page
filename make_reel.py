@@ -3198,6 +3198,8 @@ POSE_ALIAS = {"hello": "wave", "greet": "wave", "ok": "thumbs", "approve": "thum
               "clock": "watch", "fear": "panic", "worry": "panic", "shh": "secret", "whisper": "secret",
               "haha": "laugh", "confident": "smug", "wow": "shock", "surprise": "shock", "relax": "coffee",
               "advice": "tip", "doubt": "skeptic", "heart": "love", "thanks": "love"}
+POSE_FALLBACK = {"love": ("thumbs", "laugh"), "skeptic": ("smug", "think"), "celebrate": ("laugh", "idea", "thumbs"),
+                 "panic": ("shock",), "shock": ("panic",), "secret": ("tip", "smug"), "coffee": ("smug", "thumbs")}
 LAYOUT_POSE = {"hook": "wave", "outro": "love", "compare": "present", "checklist": "smug", "bigstat": "shock",
                "graph": "present", "steps": "tip", "bars": "present", "quote": "idea", "crowd": "skeptic",
                "timeline": "watch", "loop": "think", "icon": "tip"}
@@ -4132,7 +4134,8 @@ def scene_page(i, sc, beats, dur, prev, wolf_files, pose_dims, font_head, font_c
     K = WOLF_H / 265.0
     imgs = []
     for n_, (pose, t0) in enumerate(seq):
-        pose = pose if pose in wolf_files else next(iter(wolf_files))
+        pose = next((c for c in [pose, *POSE_FALLBACK.get(pose, ()), "wave", "present", "tip"] if c in wolf_files),
+                    next(iter(wolf_files)))
         end = seq[n_ + 1][1] if n_ + 1 < len(seq) else dur + 5
         pw, ph = pose_dims[pose]
         imgs.append(f"<img src='wolf/{pose}.png' data-t='{t0}' data-e='{end}' data-flip='{flip}' "
