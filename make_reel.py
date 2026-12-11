@@ -46,9 +46,11 @@ UA = ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
 # ------------------------------------------------------------------ config
 W, H = 1080, 1920
 FPS = int(os.environ.get("REEL_FPS", "30") or 30)
-GROUND = 1500                         # y of the dashed ground line (the wolf's feet)
-ZONE_TOP, ZONE_BOTTOM = 430, 1190     # free area for diagrams (title pill sits above, wolf below)
-WOLF_H = int(os.environ.get("WOLF_H", "300") or 300)   # reference character is ~14% of the frame height
+GROUND = 1560                         # y of the dashed ground line (the wolf's feet)
+TITLE_Y = 290                         # y of the pill title
+ZONE_SCALE, ZONE_ORIGIN_Y = 0.90, 380 # diagrams are drawn on a 1080x(430..1190) canvas and scaled into the free area
+KEY_Y = 1318                          # y of the keyword chips (the band next to the wolf)
+WOLF_H = int(os.environ.get("WOLF_H", "400") or 400)   # character height in px (reference video: ~14%, now ~21%)
 SUBTITLES = os.environ.get("SUBTITLES", "0").strip() == "1"
 RENDER_WORKERS = int(os.environ.get("RENDER_WORKERS", "3") or 3)
 
@@ -3114,8 +3116,9 @@ svg.full{position:absolute;left:0;top:0;width:__W__px;height:__H__px;overflow:vi
 .dot{fill:none;stroke:rgba(255,255,255,.75);stroke-width:4;stroke-linecap:round;stroke-dasharray:1 15}
 .ground{position:absolute;left:60px;width:960px;top:__G__px;height:0;border-top:3px dashed rgba(255,255,255,.55)}
 #wolf{position:absolute;left:0;top:__G__px;width:0;height:0}
-#wolf .glow{position:absolute;left:-250px;top:-330px;width:500px;height:400px;
+#wolf .glow{position:absolute;left:-__GHW__px;top:-__GT__px;width:__GW__px;height:__GH__px;
  background:radial-gradient(ellipse at 50% 55%,rgba(255,255,255,.17),rgba(255,255,255,0) 68%)}
+.zone{position:absolute;left:0;top:0;width:__W__px;height:__H__px;transform-origin:540px __ZOY__px;transform:scale(__ZS__)}
 #wolf .m{position:absolute;left:0;top:0;width:0;height:0}
 #wolf img{position:absolute;left:0;bottom:-6px;transform:translateX(-50%);visibility:hidden}
 .sub{position:absolute;left:90px;right:90px;top:__SUBY__px;text-align:center;font-size:44px;font-weight:700;line-height:1.5;
@@ -3198,8 +3201,8 @@ POSE_ALIAS = {"hello": "wave", "greet": "wave", "ok": "thumbs", "approve": "thum
 LAYOUT_POSE = {"hook": "wave", "outro": "love", "compare": "present", "checklist": "smug", "bigstat": "shock",
                "graph": "present", "steps": "tip", "bars": "present", "quote": "idea", "crowd": "skeptic",
                "timeline": "watch", "loop": "think", "icon": "tip"}
-LAYOUT_WOLF_X = {"hook": 540, "outro": 540, "compare": 540, "checklist": 190, "bigstat": 190, "graph": 150,
-                 "steps": 150, "bars": 150, "quote": 880, "crowd": 540, "timeline": 190, "loop": 150, "icon": 880}
+LAYOUT_WOLF_X = {"hook": 540, "outro": 540, "compare": 540, "checklist": 200, "bigstat": 200, "graph": 190,
+                 "steps": 190, "bars": 190, "quote": 870, "crowd": 540, "timeline": 200, "loop": 190, "icon": 870}
 
 
 def find_wolf_files():
@@ -3313,37 +3316,102 @@ def bez(p0, p1, p2, p3, t):
 
 
 class Stage:
-    """Collects the animated elements of one scene. Times are seconds from the scene start."""
+    """Collects the animated elements of one scene. Times are seconds from the scene start.
+    zone items live in a scaled wrapper (diagrams); fixed items (title, keyword chips, crowd) are not scaled."""
 
-    def __init__(self, beats, dur):
+    def __init__(self, beats, dur, narr=None):
         self.beats, self.dur = beats or [0.0], dur
-        self.items, self.sfx = [], []
+        self.narr = narr or []            # [(normalized sentence, start s, speech end s)]
+        self.zone, self.fixed, self.sfx = [], [], []
+
+    @property
+    def items(self):
+        return self.zone
 
     def t(self, beat, delay=0.0):
+        if isinstance(beat, float):       # a float is an absolute scene time (see tb / word_t)
+            return round(max(beat, 0.0) + delay, 3)
         b = self.beats[min(max(int(beat), 0), len(self.beats) - 1)]
         return round(b + delay, 3)
 
-    def add(self, inner, x, y, beat=0, delay=0.0, a="pop", d=0.45, anchor="c", sfx="pop", end=None, extra=""):
+    def word_t(self, label):
+        """Time (s) at which the narrator says `label` (first word of it found in the sentences), or None."""
+        toks = sorted({w for w in re.split(r"\s+", norm(str(label or ""))) if len(re.sub(r"[^\w]", "", w)) >= 3},
+                      key=len, reverse=True)
+        for tok in toks:
+            tok = re.sub(r"[^\w]", "", tok)
+            for text, t0, t1 in self.narr:
+                m = re.search(r"(?<![\w])" + re.escape(tok), text)
+                if m:
+                    frac = m.start() / max(len(text), 1)
+                    return max(t0 + frac * max(t1 - t0, 0.3) - 0.14, 0.05)
+        return None
+
+    def tb(self, label, i, n):
+        """Appearance time of item i of n: the moment its own word is spoken, else its sentence."""
+        tw = self.word_t(label)
+        return float(tw) if tw is not None else beat_of(i, n, len(self.beats))
+
+    def add(self, inner, x, y, beat=0, delay=0.0, a="pop", d=0.45, anchor="c", sfx="pop", end=None, extra="", fixed=False):
         t0 = self.t(beat, delay)
         cls = {"c": "c", "b": "cb", "t": "ct"}[anchor]
-        endattr = f" data-x='{end}'" if end is not None else ""
-        self.items.append(f"<div class='el' data-t='{t0}' data-d='{d}' data-a='{a}'{endattr} {extra} "
-                          f"style='left:{x}px;top:{y}px'><div class='{cls}'>{inner}</div></div>")
+        endattr = f" data-x='{round(end, 3)}'" if end is not None else ""
+        (self.fixed if fixed else self.zone).append(
+            f"<div class='el' data-t='{t0}' data-d='{d}' data-a='{a}'{endattr} {extra} "
+            f"style='left:{x}px;top:{y}px'><div class='{cls}'>{inner}</div></div>")
         if sfx:
             self.sfx.append((t0, sfx))
         return t0
 
     def svg(self, inner, beat=0, delay=0.0, a="draw", d=1.0, sfx=None, extra=""):
         t0 = self.t(beat, delay)
-        self.items.append(f"<div class='el' data-t='{t0}' data-d='{d}' data-a='{a}' {extra}>"
-                          f"<svg class='full' viewBox='0 0 {W} {H}'>{inner}</svg></div>")
+        self.zone.append(f"<div class='el' data-t='{t0}' data-d='{d}' data-a='{a}' {extra}>"
+                         f"<svg class='full' viewBox='0 0 {W} {H}'>{inner}</svg></div>")
         if sfx:
             self.sfx.append((t0, sfx))
         return t0
 
     def title(self, text):
         if text:
-            self.add(pill(text), 540, 330, 0, 0.04, "pop", 0.5)
+            self.add(pill(text), 540, TITLE_Y, 0, 0.04, "pop", 0.5, fixed=True)
+
+
+def hl_html(text, words):
+    """Escape a line and put the key words on a white highlighter pill (key words are 'drawn' into the picture)."""
+    out = html.escape(text)
+    for w in sorted({norm(x) for x in words or [] if x}, key=len, reverse=True):
+        if len(w) < 3:
+            continue
+        out = re.sub(r"(?<![\w])(" + re.escape(html.escape(w)) + r"[\w\u200c]*)",
+                     r"<span style='background:#fff;color:#000;border-radius:16px;padding:0 14px'>\1</span>", out, count=1)
+    return out
+
+
+def add_keys(S, keys, wx):
+    """Keyword chips: the important words of the narration pop up as picture + word, exactly when they are spoken.
+    They live in the free band beside the wolf; each chip is replaced by the next one."""
+    keys = [k for k in (keys or []) if k.get("word")][:3]
+    if not keys:
+        return
+    side = 720 if wx < 400 else (360 if wx > 680 else None)
+    times = []
+    for i, k in enumerate(keys):
+        t = S.word_t(k["word"])
+        times.append(t if t is not None else S.t(min(i, len(S.beats) - 1), 0.3))
+    order = sorted(range(len(keys)), key=lambda i: times[i])
+    starts, prev = {}, None
+    for i in order:
+        t = times[i] if prev is None else max(times[i], prev + 0.8)
+        starts[i] = round(t, 3)
+        prev = t
+    ranked = [starts[i] for i in order]
+    for rank, i in enumerate(order):
+        k = keys[i]
+        x = side if side else (190 if rank % 2 == 0 else 890)
+        end = ranked[rank + 1] if rank + 1 < len(ranked) else None
+        inner = (f"<div style='display:flex;flex-direction:column;align-items:center;gap:18px'>"
+                 f"{badge(k['icon'], 190)}<div class='pill ol sm fit' data-maxw='360'>{esc(k['word'])}</div></div>")
+        S.add(inner, x, KEY_Y, starts[i], 0.0, "pop", 0.45, end=end, fixed=True)
 
 
 def path_el(d, dt=0.0, dd=0.8, cls="st", fill=False):
@@ -3361,7 +3429,7 @@ def beat_of(i, n_items, n_beats):
 # ------------------------------------------------------------------ layouts
 # Every layout: L_xxx(S, d, ctx) draws into the Stage and returns nothing. d = scene data (already normalized).
 def L_hook(S, d, ctx):
-    S.add(f"<div class='pill ol xs'>{esc(BRAND_NAME)}</div>", 540, 236, 0, 0.0, "fade", 0.5, sfx=None)
+    S.add(f"<div class='pill ol xs'>{esc(BRAND_NAME)}</div>", 540, 236, 0, 0.0, "fade", 0.5, sfx=None, fixed=True)
     text = d.get("text", "")
     lines = wrap_words(fix_persian(strip_marks(text)), 15)[:4] or [""]
     hl = fix_persian(strip_marks(d.get("hl", "")))
@@ -3378,18 +3446,18 @@ def L_hook(S, d, ctx):
             else:
                 parts.append(html.escape(w))
         S.add(f"<div style='font-weight:900;font-size:{fs}px;line-height:1.35;text-align:center'>{' '.join(parts)}</div>",
-              540, y0 + i * (fs + 36), 0, 0.12 + 0.2 * i, "rise", 0.55, sfx="pop" if i == 0 else None)
-    S.add(f"<div class='pill ol sm'>{esc(TEASER)} &#8595;</div>", 540, 1100, len(S.beats) - 1 if len(S.beats) > 1 else 0,
-          1.0 if len(S.beats) == 1 else 0.2, "pop", 0.45)
+              540, y0 + i * (fs + 36), 0, 0.12 + 0.2 * i, "rise", 0.55, sfx="pop" if i == 0 else None, fixed=True)
+    S.add(f"<div class='pill ol sm'>{esc(TEASER)} &#8595;</div>", 540, 1040, len(S.beats) - 1 if len(S.beats) > 1 else 0,
+          1.0 if len(S.beats) == 1 else 0.2, "pop", 0.45, fixed=True)
 
 
 def L_outro(S, d, ctx):
-    S.add(f"<div class='pill ol xs'>{esc(BRAND_NAME)}</div>", 540, 236, 0, 0.0, "fade", 0.5, sfx=None)
+    S.add(f"<div class='pill ol xs'>{esc(BRAND_NAME)}</div>", 540, 236, 0, 0.0, "fade", 0.5, sfx=None, fixed=True)
     S.add(f"<div class='quote' style='font-size:84px;width:880px;line-height:1.5'>{esc(d.get('text') or SLOGAN)}</div>",
-          540, 640, 0, 0.1, "rise", 0.6, sfx="pop")
+          540, 600, 0, 0.1, "rise", 0.6, sfx="pop", fixed=True)
     for i, (kind, label) in enumerate(CTA_ITEMS):
         S.add(f"<div class='pill ol' style='gap:20px;font-size:48px'>{wicon(kind, 58)}<span>{esc(label)}</span></div>",
-              540, 860 + i * 125, 0, 0.9 + 0.35 * i, "pop", 0.45, sfx="pop")
+              540, 800 + i * 120, 0, 0.9 + 0.35 * i, "pop", 0.45, sfx="pop", fixed=True)
 
 
 def L_compare(S, d, ctx):
@@ -3398,13 +3466,13 @@ def L_compare(S, d, ctx):
     n = len(items)
     xs = {1: [540], 2: [320, 760], 3: [190, 540, 890]}[n]
     for i, it in enumerate(items):
-        b, x = beat_of(i, n, len(S.beats)), xs[i]
+        b, x = S.tb(it["label"], i, n), xs[i]
         S.add(pill(it["label"], "sm"), x, 640, b, 0.0, "pop", 0.45)
         S.add(badge(it["icon"], 230), x, 840, b, 0.14, "pop", 0.5)
         if it.get("value"):
             vh, counts = value_html(it["value"], "val")
             S.add(vh, x, 1040, b, 0.36, "rise", 0.55, sfx="pop", extra="data-cnt='1.0'" if counts else "")
-    dots = "".join(f"<path class='dot' d='M540 1196 L{x} 972'/>" for x in xs)
+    dots = "".join(f"<path class='dot' d='M540 1250 L{x} 972'/>" for x in xs)
     S.svg(dots, 0, 0.5, "fade", 0.8)
 
 
@@ -3418,7 +3486,7 @@ def L_checklist(S, d, ctx):
     if d.get("heading"):
         S.add(pill(d["heading"], "xs ol"), 560, top, 0, 0.2, "pop", 0.4)
     for i, r in enumerate(rows):
-        b = beat_of(i, n, len(S.beats))
+        b = S.tb(r["text"], i, n)
         y = top + 100 + i * 120
         dim = " dim" if r.get("mark") == "none" else ""
         S.add(f"<div class='txt{dim}' style='width:560px;text-align:right;font-size:46px'>{esc(r['text'])}</div>", 640, y, b, 0.0, "rise", 0.4, sfx=None)
@@ -3499,7 +3567,7 @@ def L_steps(S, d, ctx):
     base = 1150
     hstep = 460 // n
     for i, text in enumerate(items):
-        b = beat_of(i, n, len(S.beats))
+        b = S.tb(text, i, n)
         h = hstep * (i + 1) + 80
         x = x0 + i * sw + sw // 2
         S.add(f"<div class='box' style='width:{sw - 10}px;height:{h}px;border-radius:22px 22px 0 0;display:flex;align-items:flex-end;"
@@ -3520,7 +3588,7 @@ def L_bars(S, d, ctx):
     total = n * bw + (n - 1) * gap
     base = 1090
     for i, br in enumerate(bars):
-        b = beat_of(i, n, len(S.beats))
+        b = S.tb(br["label"], i, n)
         x = 540 - total // 2 + bw // 2 + i * (bw + gap)
         h = max(70, int(480 * br["value"] / vmax)) if vmax > 0 else 70
         fill = "background:#fff" if br.get("hot") else "background:rgba(255,255,255,.07)"
@@ -3538,10 +3606,11 @@ def L_quote(S, d, ctx):
     if d.get("icon"):
         S.add(wicon(d["icon"], 150), 540, 560, 0, 0.1, "pop", 0.5)
     lines = wrap_words(fix_persian(strip_marks(d["text"])), 20)[:4]
+    hw = [k["word"] for k in d.get("keys", [])]
     h = 90 + 108 * len(lines)
     cy = 880
     S.add(f"<div class='box' style='width:880px;height:{h}px'></div>", 540, cy, 0, 0.1, "fade", 0.5, sfx=None)
-    S.add(f"<div class='quote'>{'<br>'.join(html.escape(l) for l in lines)}</div>", 540, cy, 0, 0.25, "rise", 0.55, sfx="pop")
+    S.add(f"<div class='quote'>{'<br>'.join(hl_html(l, hw) for l in lines)}</div>", 540, cy, 0, 0.25, "rise", 0.55, sfx="pop")
     if d.get("sub"):
         S.add(pill(d["sub"], "ol sm"), 540, cy + h // 2 + 80, 1 if len(S.beats) > 1 else 0,
               0.1 if len(S.beats) > 1 else 1.0, "pop", 0.45)
@@ -3563,17 +3632,17 @@ def L_crowd(S, d, ctx):
         S.add(f"<div class='quote' style='font-size:58px'>{'<br>'.join(html.escape(l) for l in lines)}</div>",
               540, 760, 0, 0.25, "rise", 0.5, sfx="pop")
     people = d["people"][:4]
-    slots = {1: [810], 2: [260, 820], 3: [170, 350, 860], 4: [150, 330, 750, 930]}[len(people)]
+    slots = {1: [830], 2: [250, 830], 3: [140, 320, 880], 4: [130, 310, 790, 950]}[len(people)]
     for i, pr in enumerate(people):
-        b = beat_of(i, len(people), len(S.beats))
+        b = S.tb(pr.get("label") or pr.get("tag"), i, len(people))
         hero = bool(pr.get("hero"))
         sc = 1.15 if hero else 0.85
         x = slots[i]
-        S.add(_person(sc, hero), x, GROUND, b, 0.0, "pop", 0.45, anchor="b", sfx="pop")
+        S.add(_person(sc, hero), x, GROUND, b, 0.0, "pop", 0.45, anchor="b", sfx="pop", fixed=True)
         if pr.get("tag"):
-            S.add(tag(pr["tag"]), x, GROUND - int(210 * sc) - 46, b, 0.3, "pop", 0.4, sfx=None)
+            S.add(tag(pr["tag"]), x, GROUND - int(210 * sc) - 46, b, 0.3, "pop", 0.4, sfx=None, fixed=True)
         if pr.get("label"):
-            S.add(f"<div class='txt' style='font-size:32px;opacity:.85'>{esc(pr['label'])}</div>", x, GROUND + 52, b, 0.2, "fade", 0.4, sfx=None)
+            S.add(f"<div class='txt' style='font-size:32px;opacity:.85'>{esc(pr['label'])}</div>", x, GROUND + 52, b, 0.2, "fade", 0.4, sfx=None, fixed=True)
 
 
 def L_timeline(S, d, ctx):
@@ -3584,7 +3653,7 @@ def L_timeline(S, d, ctx):
     y = 860
     S.svg(path_el(f"M960 {y} H{xs[-1] - 40}", 0, max(S.dur * 0.6, 1.5), "st"), 0, 0.2, "draw", max(S.dur * 0.6, 1.5) + 0.2)
     for i, p in enumerate(pts):
-        b = beat_of(i, n, len(S.beats))
+        b = S.tb(p["label"], i, n)
         S.add("<div class='badge' style='width:46px;height:46px;border-width:4px;background:#000'></div>", xs[i], y, b, 0.0, "pop", 0.4)
         above = (i % 2 == 0)
         ly = y - 100 if above else y + 100
@@ -3601,7 +3670,7 @@ def L_loop(S, d, ctx):
     angs = [-90 + i * 360 / n for i in range(n)]
     S.add(badge(d["icon"], 190), cx, cy, 0, 0.1, "pop", 0.5)
     for i, text in enumerate(nodes):
-        b = beat_of(i, n, len(S.beats))
+        b = S.tb(text, i, n)
         a = math.radians(angs[i])
         S.add(pill(text, "xs"), round(cx + R * math.cos(a)), round(cy + R * math.sin(a)), b, 0.0, "pop", 0.45)
         a1, a2 = math.radians(angs[i] + 24), math.radians(angs[(i + 1) % n] - 24 + (360 if n == 1 else 0) + (360 if (angs[(i + 1) % n] - 24) < angs[i] + 24 else 0))
@@ -3761,7 +3830,19 @@ def _norm_scene(sc):
         d.update(icon=_icon(data.get("icon")), label=_s(data.get("label") or d.get("title"), 26), sub=_s(data.get("sub"), 50))
         if d["label"] == d["title"]:
             d["label"] = ""
-    return {"layout": layout, "title": title, "say": say, "pose": pose_name(sc.get("pose"), layout),
+    joined = norm(" ".join(say))
+    keys = []
+    for k in (sc.get("keys") or data.get("keys") or []):
+        k = {"word": k} if isinstance(k, str) else k
+        if isinstance(k, dict) and k.get("word"):
+            word = _s(k["word"], 22)
+            first = next((t for t in re.split(r"\s+", norm(word)) if len(t) >= 3), norm(word))
+            if first and first in joined and norm(word) not in {norm(x["word"]) for x in keys}:
+                keys.append({"word": word, "icon": _icon(k.get("icon"))})
+    keys = keys[:3] or auto_keys(say)
+    d["keys"] = keys
+    return {"layout": layout, "title": title or _title_of(" ".join(say)), "say": say,
+            "pose": pose_name(sc.get("pose"), layout), "keys": keys,
             "poses": [pose_name(p, layout) for p in (sc.get("poses") or [])][:6], "d": d}
 
 
@@ -3789,66 +3870,141 @@ def story_text(story):
     return "\n".join(" ".join(s["say"]) for s in story["scenes"][1:-1])
 
 
-def _title_of(sentence):
-    words = [w for w in re.split(r"\s+", strip_marks(sentence)) if w]
-    while len(words) > 1 and words[0] in STOP_START:
-        words = words[1:]
-    return clip(" ".join(words[:3]).strip("،,.؟?!:؛"), 26)
+KEY_STOP = STOP_START | {"می", "هم", "را", "با", "در", "به", "از", "که", "این", "آن", "است", "شد", "بود", "دارد", "دارند",
+                         "خیلی", "فقط", "هیچ", "چه", "چرا", "چون", "هر", "بعد", "پس", "وقتی", "اگر", "ولی", "اما", "یا", "تا",
+                         "بی", "همین", "همان", "باید", "نیز", "ولی", "برای", "دفعه", "بار", "روی", "زیر", "مثل", "نه", "بله",
+                         "حدود", "بجای", "بهجای", "بیشتر", "کمتر", "خودشان", "خودش", "دوباره", "یادت", "بقیه", "بعد"}
+_FA_WORD = re.compile(r"[\u0600-\u06FF\u200c]{3,}")
 
 
-def heuristic_story(text, hook=""):
-    """Offline director: paragraphs -> scenes, layout picked from simple cues. Used when the AI director fails."""
-    text = text.strip()
-    paras = [" ".join(p.split()) for p in re.split(r"\n\s*\n|\n", text) if p.strip()]
-    paras = [p for p in paras if not p.startswith("#")]
-    sents = sentences(" ".join(paras))
-    if not hook:
-        hook = clip(re.split(r"[.؟?!]", sents[0])[0], 80) if sents else ""
-        if len(sents) > 1:                      # the hook is spoken on its own: do not repeat it in scene 1
-            first = sents[0]
-            paras[0] = " ".join(paras[0].replace(first, "", 1).split()) or paras[0]
-            if not paras[0].strip():
-                paras = paras[1:]
-            sents = sents[1:]
-    groups = []
-    if len(paras) > 1:
-        groups = [sentences(p) for p in paras]
+def auto_keys(say, limit=3):
+    """Key words of the narration (one per sentence): the word whose meaning matches an icon best."""
+    out, seen = [], set()
+    for sent in say:
+        best = None
+        for tok in _FA_WORD.findall(strip_marks(sent)):
+            n_ = norm(tok)
+            if n_ in KEY_STOP or n_ in seen:
+                continue
+            ranked = rank_icons(tok)
+            if ranked and ranked[0][1] >= 1.5 and (best is None or ranked[0][1] > best[0]):
+                best = (ranked[0][1], tok)
+        if best:
+            out.append({"word": best[1], "icon": None})
+            seen.add(norm(best[1]))
+        if len(out) >= limit:
+            break
+    return out
+
+
+def _title_of(text):
+    """2-3 word title: the strongest key words of the text, else its first content words."""
+    pick = [t for t in _FA_WORD.findall(strip_marks(text)) if norm(t) not in KEY_STOP]
+    words, seen = [], set()
+    for k in auto_keys([text], 1) + [{"word": t} for t in pick]:
+        n_ = norm(k["word"])
+        if n_ not in seen and len(words) < 2:
+            words.append(k["word"])
+            seen.add(n_)
+    return clip(" ".join(words), 26)
+
+
+_UNITS = "درصد|٪|%|تومان|دلار|یورو|میلیون|میلیارد|هزار|ساعت|روز|ماه|سال|برابر|نفر|بار|دقیقه|متر|کیلو|کیلومتر|درجه|قلب|نورون|ثانیه|هفته"
+
+
+def heuristic_scene(sents, idx=0, prev=None):
+    """Local director for ONE scene (used when the AI plan for that scene is missing or invalid)."""
+    plain = fix_persian(strip_marks(" ".join(sents)))
+    title = _title_of(plain)
+    keys = auto_keys(sents)
+    layout, data = None, {}
+    m = re.search(rf"(?<![\w])([\d۰-۹][\d۰-۹٬,.٫]*)\s*({_UNITS})?", plain)
+    if m and (m.group(2) or len(re.sub(r"\D", "", m.group(1).translate(_TO_EN))) >= 2):
+        layout = "bigstat"
+        data = {"value": (m.group(1) + (" " + m.group(2) if m.group(2) else "")).strip(), "caption": title}
+    elif "؟" in plain or "?" in plain:
+        q = next((s for s in sents if "؟" in s or "?" in s), sents[0])
+        layout, data = "quote", {"text": clip(" ".join(fix_persian(strip_marks(q)).split()[:9]), 60)}
     else:
+        cycle = ("icon", "quote", "icon", "steps")
+        pick = cycle[idx % len(cycle)]
+        parts = [x.strip() for x in re.split(r"[،,]", sents[0]) if len(x.strip()) > 2]
+        if pick == "steps" and len(parts) >= 3:
+            layout, data = "steps", {"steps": [clip(" ".join(x.split()[:3]), 22) for x in parts[:4]]}
+        elif pick == "quote":
+            short = min(sents, key=lambda s: len(s))
+            layout, data = "quote", {"text": clip(" ".join(fix_persian(strip_marks(short)).split()[:9]), 60)}
+        else:
+            layout, data = "icon", {"label": keys[0]["word"] if keys else title}
+    if layout == prev and layout not in ("icon",):
+        layout, data = "icon", {"label": keys[0]["word"] if keys else title}
+    return {"layout": layout, "title": title, "say": sents, "keys": keys, "data": data}
+
+
+def split_scenes(text, max_sent=3, max_words=38):
+    """Author's text -> list of scenes, each a list of sentences. The text itself is never changed."""
+    groups = []
+    for para in [p for p in re.split(r"\n\s*\n|\n", text.strip()) if p.strip() and not p.strip().startswith("#")]:
         cur = []
-        for s in sents:
-            if cur and (len(cur) >= 2 or len(" ".join(cur + [s])) > 170):
+        for s in sentences(para):
+            if cur and (len(cur) >= max_sent or sum(len(x.split()) for x in cur) + len(s.split()) > max_words):
                 groups.append(cur)
                 cur = []
             cur.append(s)
         if cur:
-            groups.append(cur)
-    scenes, rot = [], 0
-    cycle = ("icon", "quote", "icon", "steps_or_quote")
-    for g in groups:
-        joined = " ".join(g)
-        plain = fix_persian(strip_marks(joined))
-        layout, data = None, {}
-        m = re.search(r"([\d۰-۹][\d۰-۹٬,.٫]*)\s*(درصد|٪|%|تومان|دلار|میلیون|میلیارد|هزار|ساعت|روز|ماه|سال|برابر|نفر|بار|دقیقه)?", plain)
-        if m and len(re.sub(r"\D", "", m.group(1).translate(_TO_EN))) >= 1:
-            layout = "bigstat"
-            data = {"value": (m.group(1) + (" " + m.group(2) if m.group(2) else "")).strip(), "caption": _title_of(plain)}
-        elif plain.rstrip().endswith(("؟", "?")):
-            layout, data = "quote", {"text": clip(plain, 80)}
-        else:
-            pick = cycle[rot % len(cycle)]
-            rot += 1
-            if pick == "steps_or_quote":
-                parts = [p.strip() for p in re.split(r"[،,]", g[0]) if len(p.strip()) > 2]
-                if len(parts) >= 3:
-                    layout, data = "steps", {"steps": [clip(" ".join(x.split()[:3]), 22) for x in parts[:4]]}
-                else:
-                    layout, data = "quote", {"text": clip(g[0], 80)}
-            elif pick == "quote":
-                layout, data = "quote", {"text": clip(g[0], 80)}
+            if groups and sum(len(x.split()) for x in cur) < 7 and sum(len(x.split()) for x in groups[-1]) + sum(len(x.split()) for x in cur) <= max_words:
+                groups[-1] += cur            # a very short paragraph rides along with the previous scene
             else:
-                layout, data = "icon", {"label": _title_of(plain)}
-        scenes.append({"layout": layout, "title": _title_of(plain), "say": g, "data": data})
-    return {"hook": hook, "tag": "آموزشی", "scenes": scenes}
+                groups.append(cur)
+    return groups
+
+
+def _digits_of(s):
+    return set(re.findall(r"\d+", str(s).translate(str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789"))))
+
+
+def build_story(groups, plan=None, hook="", hl="", tag=""):
+    """groups (made by split_scenes) + the AI's visual plan -> storyboard. The narration always comes from `groups`,
+    so no word can be lost; a scene whose AI plan is missing or invalid gets the local director instead.
+    Returns (story, number of scenes that use the AI plan)."""
+    plan = plan if isinstance(plan, dict) else {}
+    planned = {}
+    for k, sc in enumerate(plan.get("scenes") or []):
+        if isinstance(sc, dict):
+            i = sc.get("i")
+            planned[int(i) if str(i).isdigit() else k + 1] = sc
+    allowed = {str(n) for n in range(0, 11)}
+    for g in groups:
+        allowed |= _digits_of(" ".join(g))
+    scenes, prev, used_ai = [], None, 0
+    for k, g in enumerate(groups, start=1):
+        raw, sc = None, planned.get(k)
+        if sc:
+            cand = {"layout": sc.get("layout"), "title": sc.get("title"), "say": g, "pose": sc.get("pose"),
+                    "poses": sc.get("poses"), "keys": sc.get("keys"), "data": sc.get("data") or {}}
+            check = {k: v for k, v in cand["data"].items() if k != "bars"} if isinstance(cand["data"], dict) else {}
+            check["bar_texts"] = [b.get("text", "") for b in (cand["data"].get("bars") or []) if isinstance(b, dict)] \
+                if isinstance(cand["data"], dict) else []
+            ok_digits = _digits_of(json.dumps([cand["title"], check], ensure_ascii=False)) <= allowed
+            n_ = _norm_scene(cand) if ok_digits else None
+            if n_ and n_["layout"] == str(cand["layout"]).strip().lower() and not (n_["layout"] == prev and n_["layout"] != "icon"):
+                raw, used_ai = cand, used_ai + 1
+        if raw is None:
+            raw = heuristic_scene(g, k - 1, prev)
+        prev = raw["layout"]
+        scenes.append(raw)
+    return {"hook": hook, "hl": hl, "tag": tag or "آموزشی", "scenes": scenes}, used_ai
+
+
+def heuristic_story(text, hook=""):
+    """Offline director for a whole text (all scenes local)."""
+    groups = split_scenes(text)
+    if not hook and groups:
+        first = groups[0][0]
+        hook = clip(re.split(r"[.؟?!]", first)[0], 80)
+        if len(groups[0]) > 1:                  # the hook is spoken on its own: do not repeat it in scene 1
+            groups[0] = groups[0][1:]
+    return build_story(groups, None, hook)[0]
 
 
 # ------------------------------------------------------------------ icons: meaning-based, unique inside a video
@@ -3882,6 +4038,9 @@ def assign_icons(story):
                 (reserved.add(it["icon"]) if it.get("icon") else slots.append((it, it["label"] + " " + it.get("value", ""), ctxt)))
         elif ly in ("icon", "loop"):
             (reserved.add(d["icon"]) if d.get("icon") else slots.append((d, (d.get("label") or sc["title"] or ctxt), ctxt)))
+        if ly not in ("hook", "outro", "crowd"):
+            for k in sc.get("keys", []):
+                (reserved.add(k["icon"]) if k.get("icon") else slots.append((k, k["word"], ctxt)))
     kinds = assign_unique_icon_kinds([(t, c) for _, t, c in slots], reserved=reserved, recent=recent)
     for (holder, _, _), kind in zip(slots, kinds):
         holder["icon"] = kind
@@ -3938,16 +4097,37 @@ def _png_size(path):
     return int.from_bytes(head[16:20], "big"), int.from_bytes(head[20:24], "big")
 
 
-def scene_page(i, sc, beats, dur, prev, wolf_files, pose_dims, font_head, font_css, sub_texts):
+def auto_poses(sc, n_beats):
+    """Wolf reacts to the sentence he hears: question -> think, exclamation / number -> shock, closing line -> thumbs."""
+    out = []
+    for k, s in enumerate(sc["say"][1:n_beats], start=1):
+        s = strip_marks(s)
+        if "؟" in s or "?" in s:
+            out.append("think")
+        elif "!" in s:
+            out.append("shock")
+        elif re.search(r"[\d۰-۹]", s):
+            out.append("shock" if sc["pose"] != "shock" else "present")
+        elif k == len(sc["say"]) - 1 and re.search(r"(^|\s)(پس|بنابراین|نتیجه|خلاصه)", s):
+            out.append("thumbs")
+        else:
+            out.append(sc["pose"])
+    return out
+
+
+def scene_page(i, sc, beats, dur, prev, wolf_files, pose_dims, font_head, font_css, sub_texts, narr):
     """HTML of one scene + its sound events. prev = (last pose, last wolf x) of the previous scene or None."""
-    S = Stage(beats, dur)
-    LAYOUTS[sc["layout"]](S, dict(sc["d"], title=sc.get("title", "")), None)
+    S = Stage(beats, dur, narr)
+    LAYOUTS[sc["layout"]](S, dict(sc["d"], title=sc.get("title", ""), keys=sc.get("keys", [])), None)
 
     wx = LAYOUT_WOLF_X.get(sc["layout"], 540)
+    if sc["layout"] not in ("hook", "outro", "crowd"):
+        add_keys(S, sc.get("keys"), wx)
     flip = "1" if wx > 540 else "0"
     seq = [(sc["pose"], 0.0)]
-    for k, p in enumerate(sc.get("poses") or []):
-        if k + 1 < len(beats):
+    extra = list(sc.get("poses") or []) or auto_poses(sc, len(beats))
+    for k, p in enumerate(extra):
+        if k + 1 < len(beats) and p != seq[-1][0]:
             seq.append((p, beats[k + 1]))
     K = WOLF_H / 265.0
     imgs = []
@@ -3963,12 +4143,15 @@ def scene_page(i, sc, beats, dur, prev, wolf_files, pose_dims, font_head, font_c
     if SUBTITLES:
         for (txt, a, b) in sub_texts:
             subs += f"<div class='sub' data-t='{a:.3f}' data-e='{b:.3f}' style='visibility:hidden'>{esc(clean_display(txt))}</div>"
+    gw, gh = int(WOLF_H * 1.7), int(WOLF_H * 1.35)
     css = (STAGE_CSS.replace("__W__", str(W)).replace("__H__", str(H)).replace("__FONT__", FONT)
-           .replace("__RENDER__", FONT_RENDERING).replace("__G__", str(GROUND)).replace("__SUBY__", str(GROUND + 120)))
+           .replace("__RENDER__", FONT_RENDERING).replace("__G__", str(GROUND)).replace("__SUBY__", str(GROUND + 120))
+           .replace("__GW__", str(gw)).replace("__GH__", str(gh)).replace("__GHW__", str(gw // 2))
+           .replace("__GT__", str(int(gh * 0.8))).replace("__ZS__", str(ZONE_SCALE)).replace("__ZOY__", str(ZONE_ORIGIN_Y)))
     js = (STAGE_JS.replace("__DUR__", f"{dur:.3f}").replace("__EXIT__", str(EXIT_T))
           .replace("__WOLF__", json.dumps({"x0": x0, "x1": wx, "pop0": pop0})))
     page = (f"<!doctype html><html lang='fa' dir='rtl'><head><meta charset='utf-8'>{font_head}<style>{font_css}{css}</style></head>"
-            f"<body><div class='bgglow'></div><div class='ground'></div>{''.join(S.items)}"
+            f"<body><div class='bgglow'></div><div class='ground'></div><div class='zone'>{''.join(S.zone)}</div>{''.join(S.fixed)}"
             f"<div id='wolf'><div class='glow'></div><div class='m'>{''.join(imgs)}</div></div>{subs}"
             f"<script>{js}</script></body></html>")
     return page, S.sfx, (seq[-1][0], wx)
@@ -4120,7 +4303,11 @@ async def build(story, d, dst):
         timing = audio[i][1]
         beats = [round(t0, 3) for (_, t0, _) in timing] or [0.0]
         subs = [(txt, t0, t1) for (txt, t0, t1) in timing]
-        page, sfx, prev = scene_page(i, sc, beats, durs[i], prev, wolf_files, dims, font_head, font_css, subs)
+        last_j = len(timing) - 1
+        fin = END_PAUSE if i == n - 1 else SCENE_PAUSE
+        narr = [(norm(txt), t0, max(t1 - chunk_pause(txt, j == last_j, fin), t0 + 0.3))
+                for j, (txt, t0, t1) in enumerate(timing)]
+        page, sfx, prev = scene_page(i, sc, beats, durs[i], prev, wolf_files, dims, font_head, font_css, subs, narr)
         f = d / f"scene_{i:02d}.html"
         f.write_text(page, encoding="utf-8")
         pages.append(f)
