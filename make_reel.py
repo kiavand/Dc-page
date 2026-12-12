@@ -3618,7 +3618,7 @@ def beat_of(i, n_items, n_beats):
 # Every layout: L_xxx(S, d, ctx) draws into the Stage and returns nothing. d = scene data (already normalized).
 def L_hook(S, d, ctx):
     """Opening of the case file: serial tab, a whispered 'secret' line, then the hook word by word."""
-    no = d.get("no", "")
+    no = ""
     S.add(f"<div class='pill ol xs'>{esc(FILE_NAME)}<span class='no'>{esc(no)}</span></div>" if no
           else f"<div class='pill ol xs'>{esc(FILE_NAME)}</div>", 540, 250, 0, 0.0, "flip", 0.55, sfx=None, fixed=True)
     S.add(f"<div class='eyebrow'>{esc(SECRET_LINE)}</div>", 540, 450, 0, 0.35, "rise", 0.6, sfx=None, fixed=True)
