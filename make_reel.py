@@ -3121,6 +3121,18 @@ body{font-family:__FONT__;__RENDER__color:var(--ink);position:relative;direction
 .w{display:inline-block;opacity:0;will-change:transform,opacity,filter}
 .w.hl{background:linear-gradient(180deg,#f6e19a,#d9b25a) no-repeat 100% 50%;background-size:0% 100%;border-radius:18px;padding:0 20px;color:var(--ink)}
 .ring{border:3px solid var(--gold);border-radius:50%;box-sizing:border-box}
+.w.cut{background:linear-gradient(var(--red),var(--red)) no-repeat 100% 50%;background-size:0% 6px;color:var(--ink)}
+.pill.t1{background:rgba(16,12,8,.92);color:var(--ink);border:2px solid var(--gold);box-shadow:none}
+.pill.t2{background:linear-gradient(180deg,#f6e19a,#d9b25a);color:#16120b;border-bottom-color:#8a6d1d}
+.pill.t3{background:linear-gradient(180deg,#f4ebd8,#e5d7b8);border-bottom:5px solid var(--gold);border-left:14px solid var(--gold);border-right:14px solid var(--gold);border-radius:4px}
+.box.b1{border:2px solid rgba(217,178,90,.85);border-radius:30px;background-image:none;box-shadow:inset 0 0 40px rgba(217,178,90,.08),0 0 30px rgba(217,178,90,.1)}
+.box.b2{border:none;border-top:3px solid var(--gold);border-bottom:3px solid var(--gold);border-radius:0;
+ background-image:linear-gradient(90deg,rgba(217,178,90,0),rgba(217,178,90,.12),rgba(217,178,90,0))}
+.box.b3{border:2px dashed rgba(217,178,90,.8);border-radius:14px;background-image:none}
+.hexo{background:var(--gold);clip-path:polygon(25% 3%,75% 3%,100% 50%,75% 97%,25% 97%,0 50%);display:flex;align-items:center;justify-content:center}
+.hexi{background:#16120b;clip-path:polygon(25% 3%,75% 3%,100% 50%,75% 97%,25% 97%,0 50%);display:flex;align-items:center;justify-content:center}
+.note{background:linear-gradient(180deg,#f4ebd8,#e6d9bb);color:#16120b;border-radius:8px;box-shadow:0 14px 36px rgba(0,0,0,.55)}
+.ghostw{font-weight:900;font-size:170px;color:transparent;-webkit-text-stroke:2px rgba(217,178,90,.95);white-space:nowrap}
 .big{font-weight:900;font-size:176px;line-height:1.1;letter-spacing:-2px;color:var(--gold2);text-shadow:0 0 60px rgba(217,178,90,.35)}
 .val{font-weight:900;font-size:76px;line-height:1.2;color:var(--gold2);text-shadow:0 0 36px rgba(217,178,90,.28)}
 .box{position:relative;box-sizing:border-box;border:1.5px solid rgba(217,178,90,.32);border-radius:6px;background-color:rgba(245,239,226,.035);
@@ -3190,6 +3202,8 @@ function seek(t){
       else if(a==='stamp'){tf='scale('+(1.75-.75*B(p)).toFixed(4)+') rotate('+(-(1-E(p))*7).toFixed(2)+'deg)';op=Math.min(1,p*5);}
       else if(a==='flip'){tf='perspective(700px) rotateX('+(-(1-E(p))*85).toFixed(2)+'deg) translateY('+(-(1-E(p))*20).toFixed(1)+'px)';op=Math.min(1,p*3);}
       else if(a==='ripple'){tf='scale('+(.25+1.55*E(p)).toFixed(4)+')';op=p<1?(1-p)*.75:0;}
+      else if(a==='ghost'){tf='rotate('+((t-t0)*1.4-7).toFixed(2)+'deg) scale('+(1+.018*(t-t0)).toFixed(4)+') translateX('+(Math.sin((t-t0)*.5)*14).toFixed(1)+'px)';op=E(p)*(+e.dataset.o||.07);}
+      else if(a==='drift'){tf='translateX('+(Math.sin((t-t0)*.35+(+e.dataset.ph||0))*46).toFixed(1)+'px) rotate('+(e.dataset.rot||0)+'deg)';op=E(p)*(+e.dataset.o||.06);}
       else if(a==='rise'){tf='translateY('+((1-E(p))*54).toFixed(2)+'px)';op=E(p);}
       else if(a==='drop'){tf='translateY('+(-(1-E(p))*54).toFixed(2)+'px)';op=E(p);}
       else if(a==='slide'){tf='translateX('+((1-E(p))*(+e.dataset.dx||140)).toFixed(2)+'px)';op=E(p);}
@@ -3200,7 +3214,9 @@ function seek(t){
           w.style.transform='translateY('+((1-eq)*44).toFixed(1)+'px) scale('+(.82+.18*B(q)).toFixed(3)+')';
           w.style.filter=q<1?'blur('+((1-eq)*9).toFixed(1)+'px)':'none';
           if(w.classList.contains('hl')){const h=E(CL((t-e._wt[i]-.12)/.38));
-            w.style.backgroundSize=(h*100).toFixed(1)+'% 100%';w.style.color=h>.55?'#16120b':'#f5efe2';}
+            w.style.backgroundSize=(h*100).toFixed(1)+'% 100%';w.style.color=h>.55?'#16120b':(e.dataset.dark==='1'?'#16120b':'#f5efe2');}
+          else if(w.classList.contains('cut')){const h=E(CL((t-e._wt[i]-.45)/.35));
+            w.style.backgroundSize=(h*100).toFixed(1)+'% 6px';w.style.opacity=(eq*(1-.5*h)).toFixed(3);}
           sig+=eq.toFixed(2);});
       }
       else if(a==='draw'){e.querySelectorAll('.dr').forEach(x=>{const dt=+x.dataset.dt||0,dd=+x.dataset.dd||d;
@@ -3288,9 +3304,9 @@ POSE_FALLBACK = {"love": ("thumbs", "laugh"), "skeptic": ("smug", "think"), "cel
                  "panic": ("shock",), "shock": ("panic",), "secret": ("tip", "smug"), "coffee": ("smug", "thumbs")}
 LAYOUT_POSE = {"hook": "secret", "outro": "love", "compare": "present", "checklist": "smug", "bigstat": "shock",
                "graph": "present", "steps": "tip", "bars": "present", "quote": "idea", "crowd": "skeptic",
-               "timeline": "watch", "loop": "think", "icon": "tip"}
+               "timeline": "watch", "loop": "think", "icon": "tip", "example": "tip"}
 LAYOUT_WOLF_X = {"hook": 540, "outro": 540, "compare": 540, "checklist": 200, "bigstat": 200, "graph": 190,
-                 "steps": 190, "bars": 190, "quote": 870, "crowd": 540, "timeline": 200, "loop": 190, "icon": 870}
+                 "steps": 190, "bars": 190, "quote": 870, "crowd": 540, "timeline": 200, "loop": 190, "icon": 870, "example": 190}
 
 
 def find_wolf_files():
@@ -3343,17 +3359,35 @@ def wicon(kind, size=120):
     return f"<svg class='ico' width='{size}' height='{size}' viewBox='0 0 120 120'>{body}</svg>"
 
 
+STYLE = {"v": 0, "lv": 0}          # per-scene look (set by scene_page): frame / tab / badge / chip variant
+
+
+def fbox(w, h, extra=""):
+    cls = ("", " b1", " b2", " b3")[STYLE["v"] % 4]
+    return f"<div class='box{cls}' style='width:{w}px;height:{h}px;{extra}'></div>"
+
+
 def badge(kind, size=220, sq=False):
-    return (f"<div class='badge{' sq' if sq else ''}' style='width:{size}px;height:{size}px'>"
-            f"{wicon(kind, int(size * 0.56))}</div>")
+    """Icon badge. The shape changes from scene to scene: circle, rounded square, hexagon, double ring."""
+    v = 1 if sq else STYLE["v"] % 4
+    ic = wicon(kind, int(size * 0.56))
+    if v == 2:
+        inner = int(size * 0.94)
+        return (f"<div class='hexo' style='width:{size}px;height:{size}px'><div class='hexi' style='width:{inner}px;"
+                f"height:{inner}px'>{ic}</div></div>")
+    if v == 3:
+        return (f"<div class='badge' style='width:{size - 24}px;height:{size - 24}px;box-shadow:0 0 0 7px #0d0b08,0 0 0 10px #d9b25a,"
+                f"0 0 60px rgba(217,178,90,.16)'>{ic}</div>")
+    return f"<div class='badge{' sq' if v == 1 else ''}' style='width:{size}px;height:{size}px'>{ic}</div>"
 
 
-def mark_svg(kind, size=54):
+def mark_svg(kind, size=54, col=None):
     if kind == "check":
         body = "<path d='M16 62 L44 90 L98 30' />"
     else:
         body = "<path d='M26 26 L94 94 M94 26 L26 94' />"
-    return (f"<svg width='{size}' height='{size}' viewBox='0 0 120 120' style='fill:none;stroke:{'#f3d98b' if kind == 'check' else '#e0634a'};stroke-width:13;"
+    col = col or ("#f3d98b" if kind == "check" else "#e0634a")
+    return (f"<svg width='{size}' height='{size}' viewBox='0 0 120 120' style='fill:none;stroke:{col};stroke-width:13;"
             f"stroke-linecap:round;stroke-linejoin:round'>{body}</svg>")
 
 
@@ -3423,16 +3457,29 @@ class Stage:
         return round(b + delay, 3)
 
     def word_t(self, label):
-        """Time (s) at which the narrator says `label` (first word of it found in the sentences), or None."""
+        """Time (s) at which the narrator says `label`: its position in the sentence is mapped onto the voiced parts of
+        the real audio (pauses at commas are skipped), or None if the label is not in the narration."""
         toks = sorted({w for w in re.split(r"\s+", norm(str(label or ""))) if len(re.sub(r"[^\w]", "", w)) >= 3},
                       key=len, reverse=True)
         for tok in toks:
             tok = re.sub(r"[^\w]", "", tok)
-            for text, t0, t1 in self.narr:
+            for text, t0, t1, iv in self.narr:
                 m = re.search(r"(?<![\w])" + re.escape(tok), text)
-                if m:
-                    frac = m.start() / max(len(text), 1)
-                    return max(t0 + frac * max(t1 - t0, 0.3) - 0.14, 0.05)
+                if not m:
+                    continue
+                letters = len(re.sub(r"[\W_]+", "", text)) or 1
+                frac = len(re.sub(r"[\W_]+", "", text[:m.start()])) / letters
+                if iv:
+                    total = sum(b_ - a_ for a_, b_ in iv)
+                    target, acc, tt = frac * total, 0.0, iv[-1][1]
+                    for a_, b_ in iv:
+                        if acc + (b_ - a_) >= target:
+                            tt = a_ + (target - acc)
+                            break
+                        acc += b_ - a_
+                else:
+                    tt = t0 + frac * max(t1 - t0, 0.3)
+                return max(tt - 0.12, 0.05)
         return None
 
     def tb(self, label, i, n):
@@ -3467,11 +3514,12 @@ class Stage:
         return t0
 
     def title(self, text, no=None):
-        """The scene label: a cream 'file tab' with the page number, slightly tilted like paper on a desk."""
+        """The scene label: a paper 'file tab' with the page number; its look changes from scene to scene."""
         if text:
             tilt = (-1.4, 1.1, -0.8, 1.3)[int(re.sub(r"\D", "", str(no or "0").translate(_TO_EN)) or 0) % 4]
-            num = f"<span class='no'>{esc(no)}</span>" if no else ""
-            self.add(f"<div class='pill fit' data-maxw='920' style='transform:rotate({tilt}deg)'>{num}<span>{esc(text)}</span></div>",
+            num = ""
+            cls = ("", " t1", " t2", " t3")[STYLE["v"] % 4]
+            self.add(f"<div class='pill{cls} fit' data-maxw='920' style='transform:rotate({tilt}deg)'>{num}<span>{esc(text)}</span></div>",
                      540, TITLE_Y, 0, 0.04, "flip", 0.55, fixed=True)
 
     def stamp(self, x, y, t, text=None):
@@ -3481,29 +3529,31 @@ class Stage:
         self.shakes.append(round(float(t), 3))
 
 
-def words_el(S, text, hl_words, x, y, style, max_chars, base=0.1, fixed=False):
-    """A text block whose words fly in one by one, exactly when the narrator says them (key words get a highlighter wipe)."""
+def words_el(S, text, hl_words, x, y, style, max_chars, base=0.1, fixed=False, dark=False, cut=False, start=None):
+    """A text block whose words fly in one by one, exactly when the narrator says them (key words get a highlighter wipe;
+    cut=True draws a red strike-through over every word instead)."""
     lines = wrap_words(fix_persian(strip_marks(text)), max_chars)[:5] or [""]
     hl = {norm(w) for w in (hl_words or []) if w}
     toks = [w for l in lines for w in l.split()]
-    start = S.t(0, base)
-    times, cur = [], start
+    first = S.t(0, base) if start is None else float(start)
+    times, cur = [], first
     for w in toks:
         tw = S.word_t(w)
         t = tw if tw is not None else cur + 0.16
-        t = max(t, cur + 0.07) if times else max(t, start)
-        times.append(round(min(t, max(S.dur - 1.0, start + 0.3)), 3))
+        t = max(t, cur + 0.07) if times else max(t, first)
+        times.append(round(min(t, max(S.dur - 1.0, first + 0.3)), 3))
         cur = t
-    html_lines, k = [], 0
+    html_lines = []
     for l in lines:
         parts = []
         for w in l.split():
             is_hl = norm(w) in hl or any(len(h) >= 3 and norm(w).startswith(h) for h in hl)
-            parts.append(f"<span class='w{' hl' if is_hl else ''}'>{html.escape(w)}</span>")
-            k += 1
+            cls = "w cut" if cut else ("w hl" if is_hl else "w")
+            parts.append(f"<span class='{cls}'>{html.escape(w)}</span>")
         html_lines.append(" ".join(parts))
-    S.add(f"<div class='wd' style='{style}'>{'<br>'.join(html_lines)}</div>", x, y, times[0] if times else start, 0.0,
-          "words", 0.4, sfx=None, fixed=fixed, extra=f"data-wt='{json.dumps(times)}'")
+    S.add(f"<div class='wd' style='{style}'>{'<br>'.join(html_lines)}</div>", x, y, times[0] if times else first, 0.0,
+          "words", 0.4, sfx=None, fixed=fixed,
+          extra=f"data-wt='{json.dumps(times)}'" + (" data-dark='1'" if dark else ""))
     for n_, t in enumerate(times):
         if n_ % 3 == 0:
             S.sfx.append((t, "pop"))
@@ -3512,7 +3562,7 @@ def words_el(S, text, hl_words, x, y, style, max_chars, base=0.1, fixed=False):
 
 def add_keys(S, keys, wx):
     """Keyword chips: the important words of the narration pop up as picture + word, exactly when they are spoken.
-    They live in the free band beside the wolf; each chip is replaced by the next one."""
+    They live in the free band beside the wolf; each chip is replaced by the next one. The chip style rotates."""
     keys = [k for k in (keys or []) if k.get("word")][:3]
     if not keys:
         return
@@ -3532,9 +3582,23 @@ def add_keys(S, keys, wx):
         k = keys[i]
         x = side if side else (190 if rank % 2 == 0 else 890)
         end = ranked[rank + 1] if rank + 1 < len(ranked) else None
-        inner = (f"<div style='display:flex;flex-direction:column;align-items:center;gap:18px'>"
-                 f"{badge(k['icon'], 190)}<div class='pill ol sm fit' data-maxw='360'>{esc(k['word'])}</div></div>")
-        S.ripple(x, KEY_Y - 30, starts[i])
+        style = (STYLE["v"] + rank) % 4
+        word = esc(k["word"])
+        if style == 0:                      # round badge + label below
+            inner = (f"<div style='display:flex;flex-direction:column;align-items:center;gap:18px'>"
+                     f"{badge(k['icon'], 190)}<div class='pill ol sm fit' data-maxw='360'>{word}</div></div>")
+        elif style == 1:                    # tilted paper sticker with the icon
+            inner = (f"<div class='pill fit' data-maxw='400' style='gap:16px;transform:rotate(-4deg);font-size:44px'>"
+                     f"{wicon(k['icon'], 70)}<span>{word}</span></div>")
+        elif style == 2:                    # big bare icon with a gold underline word
+            inner = (f"<div style='display:flex;flex-direction:column;align-items:center;gap:14px'>{wicon(k['icon'], 190)}"
+                     f"<div class='eyebrow fit' data-maxw='360' style='border-bottom:3px solid #d9b25a;padding:0 14px 4px'>{word}</div></div>")
+        else:                               # rounded square + gold bar label
+            inner = (f"<div style='display:flex;flex-direction:column;align-items:center;gap:0'>"
+                     f"<div class='badge sq' style='width:176px;height:176px'>{wicon(k['icon'], 100)}</div>"
+                     f"<div class='pill t2 sm fit' data-maxw='360' style='margin-top:-14px'>{word}</div></div>")
+        if style != 1:
+            S.ripple(x, KEY_Y - 30, starts[i])
         S.add(inner, x, KEY_Y, starts[i], 0.0, "stamp", 0.5, end=end, fixed=True, ink=True, fl=True)
 
 
@@ -3573,65 +3637,151 @@ def L_hook(S, d, ctx):
 
 
 def L_outro(S, d, ctx):
-    """Closing page of the file: the lesson of the day, a question for the comments, and the calls to action."""
+    """Closing page of the file. First a clean beat with ONLY the red stamp (nothing else on screen), then the lesson of
+    the day, a question for the comments and the calls to action."""
+    t_lesson = max(S.beats[0] - 0.55, 1.2)
+    S.add(f"<div class='stamp' style='font-size:128px;padding:10px 60px 4px'>{esc(STAMP_TEXT)}</div>", 540, 820, 0.35, 0.0, "stamp", 0.36,
+          sfx=None, fixed=True, end=t_lesson - 0.05)
+    S.sfx.append((0.35, "stamp"))
+    S.shakes.append(0.35)
     lesson = d.get("lesson")
     if lesson:
-        S.add(f"<div class='pill ol sm'>{esc(LESSON_LABEL)}</div>", 540, 400, 0, 0.0, "flip", 0.5, sfx=None, fixed=True)
+        S.add(f"<div class='pill ol sm'>{esc(LESSON_LABEL)}</div>", 540, 400, float(t_lesson), 0.0, "flip", 0.5, sfx=None, fixed=True)
         clean = fix_persian(strip_marks(lesson))
         lines = wrap_words(clean, 24)[:3]
         h = 70 + 86 * len(lines)
-        S.add(f"<div class='box' style='width:900px;height:{h}px'></div>", 540, 480 + h // 2, 0, 0.1, "fade", 0.5, sfx=None, fixed=True)
-        words_el(S, clean, [], 540, 480 + h // 2, "font-weight:800;font-size:54px;line-height:1.55;text-align:center", 24, base=0.3, fixed=True)
+        S.add(fbox(900, h), 540, 480 + h // 2, float(t_lesson), 0.12, "fade", 0.5, sfx=None, fixed=True)
+        words_el(S, clean, [], 540, 480 + h // 2, "font-weight:800;font-size:54px;line-height:1.55;text-align:center", 24,
+                 fixed=True, start=t_lesson + 0.3)
         ask_y = 480 + h + 80
     else:
         words_el(S, d.get("text") or SLOGAN, ["استمرار"], 540, 600, "font-weight:800;font-size:84px;line-height:1.5;text-align:center",
-                 16, base=0.1, fixed=True)
+                 16, fixed=True, start=t_lesson)
         ask_y = 800
     if d.get("question"):
-        S.add(f"<div class='eyebrow' style='font-size:42px'>{esc(d['question'])}</div>", 540, ask_y, 0, 1.1, "rise", 0.55, sfx=None, fixed=True)
+        S.add(f"<div class='eyebrow' style='font-size:42px'>{esc(d['question'])}</div>", 540, ask_y, float(t_lesson), 1.0, "rise", 0.55,
+              sfx=None, fixed=True)
         ask_y += 70
     for i, (kind, label) in enumerate(CTA_ITEMS):
         S.add(f"<div class='pill ol' style='gap:18px;font-size:40px'>{wicon(kind, 50)}<span>{esc(label)}</span></div>",
-              540, ask_y + 56 + i * 84, 0, 1.6 + 0.35 * i, "flip", 0.5, sfx="pop", fixed=True)
+              540, ask_y + 56 + i * 84, float(t_lesson), 1.5 + 0.35 * i, "flip", 0.5, sfx="pop", fixed=True)
 
 
 def L_compare(S, d, ctx):
+    """Two or three things side by side. Four different designs (dotted lines to the wolf / split screen / stacked cards /
+    transformation arrow) are rotated so the comparisons of different reels never look alike."""
     S.title(d["title"], d.get("_no"))
     items = d["items"][:3]
     n = len(items)
-    xs = {1: [540], 2: [320, 760], 3: [190, 540, 890]}[n]
-    for i, it in enumerate(items):
-        b, x = S.tb(it["label"], i, n), xs[i]
-        S.add(pill(it["label"], "sm"), x, 640, b, 0.0, "pop", 0.45)
-        S.ripple(x, 840, b, 0.14, 230, fixed=False)
-        S.add(badge(it["icon"], 230), x, 840, b, 0.14, "stamp", 0.55, ink=True, fl=True)
+    v = STYLE["lv"] % 4
+    if n == 3 and v in (1, 3):
+        v = 0 if v == 1 else 2
+    ts = [S.tb(it["label"], i, n) for i, it in enumerate(items)]
+
+    def val(it, x, y, b, dly=0.36):
         if it.get("value"):
             vh, counts = value_html(it["value"], "val")
-            S.add(vh, x, 1040, b, 0.36, "rise", 0.55, sfx="pop", extra="data-cnt='1.0'" if counts else "")
-    dots = "".join(f"<path class='dot' d='M540 1215 L{x} 972'/>" for x in xs)
-    S.svg(dots, 0, 0.5, "fade", 0.8)
+            S.add(vh, x, y, b, dly, "rise", 0.55, sfx="pop", extra="data-cnt='1.0'" if counts else "")
+
+    if v == 0:                                           # row of badges, dotted lines down to the wolf
+        xs = {1: [540], 2: [320, 760], 3: [190, 540, 890]}[n]
+        for i, it in enumerate(items):
+            b, x = ts[i], xs[i]
+            S.add(pill(it["label"], "sm"), x, 640, b, 0.0, "pop", 0.45)
+            S.ripple(x, 840, b, 0.14, 230, fixed=False)
+            S.add(badge(it["icon"], 230), x, 840, b, 0.14, "stamp", 0.55, ink=True, fl=True)
+            val(it, x, 1040, b)
+        S.svg("".join(f"<path class='dot' d='M540 1215 L{x} 972'/>" for x in xs), 0, 0.5, "fade", 0.8)
+    elif v == 1:                                         # split screen with a divider and a 'versus' medallion
+        xs = [790, 290]
+        S.svg(path_el("M540 500 V1150", 0, 0.9), 0, 0.1, "draw", 1.0)
+        for i, it in enumerate(items[:2]):
+            b, x = ts[i], xs[i]
+            S.add(pill(it["label"], "sm"), x, 590, b, 0.0, "flip", 0.45)
+            S.add(badge(it["icon"], 250), x, 810, b, 0.14, "stamp", 0.55, ink=True, fl=True)
+            val(it, x, 1020, b)
+        S.add("<div class='badge' style='width:96px;height:96px;background:#0d0b08;font-weight:900;font-size:34px;color:#f3d98b'>VS</div>",
+              540, 820, float(S.t(ts[1])), 0.0, "stamp", 0.4)
+    elif v == 2:                                         # stacked horizontal cards
+        h = 190 if n == 3 else 230
+        top = 620 if n == 3 else 660
+        for i, it in enumerate(items):
+            y = top + i * (h + 36)
+            vh, counts = value_html(it["value"], "val") if it.get("value") else ("", False)
+            cls = ("", " b1", " b2", " b3")[STYLE["v"] % 4]
+            card = (f"<div class='box{cls}' style='width:880px;height:{h}px;display:flex;"
+                    f"align-items:center;justify-content:space-between;padding:0 46px;box-sizing:border-box'>"
+                    f"<div style='display:flex;align-items:center;gap:26px'>{wicon(it['icon'], 96)}"
+                    f"<div class='txt' style='font-size:48px;font-weight:800'>{esc(it['label'])}</div></div>{vh}</div>")
+            S.add(card, 540, y, ts[i], 0.0, "slide", 0.5, extra=("data-dx='260' " + ("data-cnt='1.0'" if counts else "")), ink=True)
+    else:                                                # transformation: A -> B
+        xs = [800, 280]
+        for i, it in enumerate(items[:2]):
+            b, x = ts[i], xs[i]
+            S.add(pill(it["label"], "sm"), x, 640, b, 0.0, "pop", 0.45)
+            S.add(badge(it["icon"], 230), x, 830, b, 0.14, "stamp", 0.55, ink=True, fl=True)
+            val(it, x, 1030, b)
+        S.svg(path_el("M640 830 H430 M470 790 L430 830 L470 870", 0, 0.7), float(S.t(ts[1])), -0.3, "draw", 0.8)
 
 
 def L_checklist(S, d, ctx):
+    """Right / wrong lists. Four designs: boxed rows / two columns (right vs wrong) / paper notes / strike-through lines."""
     S.title(d["title"], d.get("_no"))
     rows = d["rows"][:5]
     n = len(rows)
-    h = 120 * n + 80
-    top = 560
-    row_t = [S.t(S.tb(r["text"], i, n)) for i, r in enumerate(rows)]
-    t_box = max(min(row_t) - 0.45, 0.05)
-    S.add(f"<div class='box' style='width:820px;height:{h}px'></div>", 560, top + h // 2, float(t_box), 0.0, "fade", 0.4, sfx=None)
-    if d.get("heading"):
-        S.add(pill(d["heading"], "xs ol"), 560, top, float(t_box), 0.12, "flip", 0.45)
-    for i, r in enumerate(rows):
-        b = S.tb(r["text"], i, n)
-        y = top + 100 + i * 120
-        dim = " dim" if r.get("mark") == "none" else ""
-        S.add(f"<div class='txt{dim}' style='width:560px;text-align:right;font-size:46px'>{esc(r['text'])}</div>", 640, y, b, 0.0, "rise", 0.4, sfx=None)
-        mk = r.get("mark", "check")
-        inner = (f"<div class='badge' style='width:70px;height:70px;border-width:3.5px'>"
-                 f"{mark_svg(mk, 38) if mk in ('check', 'cross') else ''}</div>")
-        S.add(inner, 250, y, b, 0.3, "pop", 0.4, sfx="ding" if mk == "check" else "pop")
+    v = STYLE["lv"] % 4
+    good = [r for r in rows if r.get("mark") != "cross"]
+    bad = [r for r in rows if r.get("mark") == "cross"]
+    if v == 1 and not (good and bad):
+        v = 0
+    ts = [S.tb(r["text"], i, n) for i, r in enumerate(rows)]
+    if v == 0:
+        h = 120 * n + 80
+        top = 560
+        t_box = max(min(S.t(t) for t in ts) - 0.45, 0.05)
+        S.add(fbox(820, h), 560, top + h // 2, float(t_box), 0.0, "fade", 0.4, sfx=None)
+        if d.get("heading"):
+            S.add(pill(d["heading"], "xs ol"), 560, top, float(t_box), 0.12, "flip", 0.45)
+        for i, r in enumerate(rows):
+            b, y = ts[i], top + 100 + i * 120
+            dim = " dim" if r.get("mark") == "none" else ""
+            S.add(f"<div class='txt{dim}' style='width:560px;text-align:right;font-size:46px'>{esc(r['text'])}</div>", 640, y, b, 0.0, "rise", 0.4, sfx=None)
+            mk = r.get("mark", "check")
+            inner = (f"<div class='badge' style='width:70px;height:70px;border-width:3.5px'>"
+                     f"{mark_svg(mk, 38) if mk in ('check', 'cross') else ''}</div>")
+            S.add(inner, 250, y, b, 0.3, "pop", 0.4, sfx="ding" if mk == "check" else "pop")
+    elif v == 1:                                         # two columns: right vs wrong
+        if d.get("heading"):
+            S.add(f"<div class='eyebrow' style='font-size:44px'>{esc(d['heading'])}</div>", 540, 520, 0, 0.2, "fade", 0.5, sfx=None)
+        for rs, x, mk, head in ((good, 790, "check", "درست"), (bad, 290, "cross", "غلط")):
+            idx = [rows.index(r) for r in rs]
+            t_col = max(min(S.t(ts[i]) for i in idx) - 0.4, 0.05)
+            h = 150 + 96 * len(rs)
+            S.add(fbox(470, h), x, 600 + h // 2, float(t_col), 0.0, "fade", 0.4, sfx=None)
+            S.add(f"<div class='pill ol sm' style='gap:12px'>{mark_svg(mk, 34)}<span>{head}</span></div>", x, 600, float(t_col), 0.1, "flip", 0.45, sfx=None)
+            for k, r in enumerate(rs):
+                S.add(f"<div class='txt' style='width:410px;font-size:40px;white-space:normal'>{esc(r['text'])}</div>", x, 700 + k * 96,
+                      ts[rows.index(r)], 0.0, "rise", 0.4, sfx="ding" if mk == "check" else "pop")
+    elif v == 2:                                         # paper notes with a mark in the corner
+        step = 150 if n <= 4 else 132
+        for i, r in enumerate(rows):
+            mk = r.get("mark", "check")
+            tilt = (-2.4, 1.8, -1.2, 2.2, -1.8)[i % 5]
+            col = "#8a6d1d" if mk == "check" else "#b3321d"
+            mark = mark_svg(mk, 54, col) if mk in ("check", "cross") else ""
+            note = (f"<div class='note' style='width:780px;padding:20px 36px 16px;font-weight:800;font-size:44px;display:flex;align-items:center;"
+                    f"justify-content:space-between;transform:rotate({tilt}deg)'><span>{esc(r['text'])}</span>{mark}</div>")
+            S.add(note, 540 + (-30 if i % 2 else 30), 600 + i * step, ts[i], 0.0, "drop", 0.5, sfx="ding" if mk == "check" else "pop")
+    else:                                                # strike-through list: gold highlight = right, red strike = wrong
+        if d.get("heading"):
+            S.add(f"<div class='eyebrow' style='font-size:44px'>{esc(d['heading'])}</div>", 540, 520, 0, 0.2, "fade", 0.5, sfx=None)
+        for i, r in enumerate(rows):
+            mk = r.get("mark", "check")
+            words = r["text"].split()
+            words_el(S, r["text"], words if mk == "check" else [], 540, 640 + i * 125,
+                     "font-weight:800;font-size:56px;line-height:1.4;text-align:center", 22, cut=(mk == "cross"), start=S.t(ts[i]))
+            if mk == "check":
+                S.sfx.append((S.t(ts[i]) + 0.3, "ding"))
 
 
 def L_bigstat(S, d, ctx):
@@ -3749,7 +3899,7 @@ def L_quote(S, d, ctx):
     hw = [k["word"] for k in d.get("keys", [])]
     h = 90 + 108 * len(lines)
     cy = 880
-    S.add(f"<div class='box' style='width:880px;height:{h}px'></div>", 540, cy, 0, 0.1, "fade", 0.5, sfx=None)
+    S.add(fbox(880, h), 540, cy, 0, 0.1, "fade", 0.5, sfx=None)
     words_el(S, clean, hw, 540, cy, "font-weight:800;font-size:66px;line-height:1.55;text-align:center", 20, base=0.3)
     if d.get("sub"):
         S.add(pill(d["sub"], "ol sm"), 540, cy + h // 2 + 80, 1 if len(S.beats) > 1 else 0,
@@ -3768,7 +3918,7 @@ def L_crowd(S, d, ctx):
     if d.get("text"):
         lines = wrap_words(fix_persian(strip_marks(d["text"])), 22)[:3]
         h = 80 + 90 * len(lines)
-        S.add(f"<div class='box' style='width:860px;height:{h}px'></div>", 540, 760, 0, 0.1, "fade", 0.5, sfx=None)
+        S.add(fbox(860, h), 540, 760, 0, 0.1, "fade", 0.5, sfx=None)
         S.add(f"<div class='quote' style='font-size:58px'>{'<br>'.join(html.escape(l) for l in lines)}</div>",
               540, 760, 0, 0.25, "rise", 0.5, sfx="pop")
     people = d["people"][:4]
@@ -3835,9 +3985,26 @@ def L_icon(S, d, ctx):
               0.1 if len(S.beats) > 1 else 1.0, "fade", 0.5, sfx=None)
 
 
+def L_example(S, d, ctx):
+    """A concrete example on a taped paper note (dark ink), with a small icon badge on its corner."""
+    S.title(d["title"], d.get("_no"))
+    clean = fix_persian(strip_marks(d["text"]))
+    lines = wrap_words(clean, 22)[:4]
+    h = 120 + 92 * len(lines)
+    cy = 840
+    S.add(f"<div class='note' style='position:relative;width:860px;height:{h}px;transform:rotate(-1.4deg)'>"
+          f"<div style='position:absolute;left:50%;top:-24px;width:190px;height:46px;margin-left:-95px;background:rgba(217,178,90,.7);"
+          f"transform:rotate(2.5deg)'></div></div>", 540, cy, 0, 0.1, "drop", 0.55)
+    words_el(S, clean, [k["word"] for k in d.get("keys", [])], 540, cy, "font-weight:800;font-size:58px;line-height:1.62;text-align:center;color:#16120b",
+             22, base=0.35, dark=True)
+    S.add(pill(d.get("label") or "مثال", "ol sm"), 800, cy - h // 2 - 8, 0, 0.3, "flip", 0.5, sfx=None)
+    if d.get("icon"):
+        S.add(badge(d["icon"], 150), 160, cy + h // 2 - 20, 0, 0.5, "stamp", 0.55, ink=True, fl=True)
+
+
 LAYOUTS = {"hook": L_hook, "outro": L_outro, "compare": L_compare, "checklist": L_checklist, "bigstat": L_bigstat,
            "graph": L_graph, "steps": L_steps, "bars": L_bars, "quote": L_quote, "crowd": L_crowd,
-           "timeline": L_timeline, "loop": L_loop, "icon": L_icon}
+           "timeline": L_timeline, "loop": L_loop, "icon": L_icon, "example": L_example}
 
 
 # ------------------------------------------------------------------ storyboard: validation + local fallback director
@@ -3845,7 +4012,7 @@ CURVES = ("up", "flat", "down", "wave")
 MARKS_OK = ("check", "cross", "none")
 STOP_START = {"و", "اما", "ولی", "پس", "که", "این", "آن", "یک", "برای", "چون", "اگر", "هر", "همه", "ما", "تو", "من",
               "آیا", "وقتی", "ولی", "یعنی", "حالا", "خب", "بعد"}
-MIN_DUR = {"hook": 2.4, "outro": 4.2, "graph": 5.2, "timeline": 4.2, "loop": 4.2, "steps": 3.6, "bigstat": 3.2,
+MIN_DUR = {"example": 3.4, "hook": 2.4, "outro": 4.2, "graph": 5.2, "timeline": 4.2, "loop": 4.2, "steps": 3.6, "bigstat": 3.2,
            "compare": 3.2, "checklist": 3.4, "bars": 3.4, "crowd": 3.2}
 
 
@@ -3965,6 +4132,11 @@ def _norm_scene(sc):
         nodes = [x for x in nodes if x]
         if len(nodes) >= 2:
             d.update(nodes=nodes[:4], icon=_icon(data.get("icon")))
+        else:
+            layout = "icon"
+    elif layout == "example":
+        if data.get("text"):
+            d.update(text=_s(data["text"], 110), label=_s(data.get("label"), 14) or "مثال", icon=_icon(data.get("icon")))
         else:
             layout = "icon"
     if layout == "icon":
@@ -4246,6 +4418,75 @@ def _png_size(path):
     return int.from_bytes(head[16:20], "big"), int.from_bytes(head[20:24], "big")
 
 
+def voiced_profile(path):
+    """Voiced intervals (seconds from the start of the file) of a narration chunk: lets text appear on the real word timing."""
+    try:
+        s, rate = _wav_samples(Path(path).read_bytes())
+        env = _envelope_db(s, rate, 0.01)
+    except Exception:
+        return None
+    if not env:
+        return None
+    thr = max(env) - 34
+    runs, i, n = [], 0, len(env)
+    while i < n:
+        if env[i] > thr:
+            j = i
+            while j < n and env[j] > thr:
+                j += 1
+            runs.append([i, j])
+            i = j
+        else:
+            i += 1
+    merged = []
+    for a, b_ in runs:
+        if merged and a - merged[-1][1] < 9:             # gaps shorter than 90 ms are not pauses
+            merged[-1][1] = b_
+        else:
+            merged.append([a, b_])
+    return [(a * 0.01, b_ * 0.01) for a, b_ in merged] or None
+
+
+def add_fill(S, sc, meta, dur):
+    """Keeps the screen alive: a huge ghost icon + two ghost words behind the diagram, and a page-progress strip on top."""
+    ly = sc["layout"]
+    if ly in ("hook", "outro"):
+        return
+    icon = next((k["icon"] for k in sc.get("keys", []) if k.get("icon")), None) or sc["d"].get("icon") or "spark"
+    big = wicon(icon, 760).replace("<svg class='ico'", "<svg class='ico' style='stroke-width:1.5'", 1)
+    S.zone.insert(0, f"<div class='el' data-t='0' data-d='1.4' data-a='ghost' data-o='0.085' style='left:540px;top:860px'>"
+                     f"<div class='c'>{big}</div></div>")
+    text = norm(" ".join(sc["say"]))
+    seen, words = set(), []
+    for w in sorted(_FA_WORD.findall(strip_marks(" ".join(sc["say"]))), key=len, reverse=True):
+        if norm(w) not in KEY_STOP and norm(w) not in seen and 4 <= len(w) <= 11:
+            seen.add(norm(w))
+            words.append(w)
+        if len(words) >= 2:
+            break
+    for k, w in enumerate(words):
+        S.zone.insert(1, f"<div class='el' data-t='{0.2 + 0.4 * k}' data-d='1.2' data-a='drift' data-o='0.075' data-ph='{k * 2.1}' "
+                         f"data-rot='{(-5, 4)[k % 2]}' style='left:{(280, 800)[k % 2]}px;top:{(560, 1120)[k % 2]}px'>"
+                         f"<div class='c ghostw fit' data-maxw='700'>{html.escape(w)}</div></div>")
+    idx, total = meta.get("idx"), meta.get("total")
+    if idx and total:                                   # progress strip: one segment per content scene (right to left)
+        w = (780 - (total - 1) * 10) / total
+        base, cur = [], ""
+        for k in range(1, total + 1):
+            xr = 930 - (k - 1) * (w + 10)
+            xl = xr - w
+            seg = f"M{xr:.1f} 214 H{xl:.1f}"
+            if k < idx:
+                base.append(f"<path d='{seg}' stroke='#d9b25a' stroke-opacity='.85' stroke-width='5' stroke-linecap='round' fill='none'/>")
+            else:
+                base.append(f"<path d='{seg}' stroke='#d9b25a' stroke-opacity='.22' stroke-width='5' stroke-linecap='round' fill='none'/>")
+            if k == idx:
+                cur = (f"<path class='dr' pathLength='1' d='{seg}' stroke='#f3d98b' stroke-width='5' stroke-linecap='round' fill='none' "
+                       f"data-dt='0' data-dd='{max(dur - 0.5, 1):.2f}'/>")
+        S.fixed.append(f"<svg class='full' viewBox='0 0 {W} {H}'>{''.join(base)}</svg>")
+        S.fixed.append(f"<div class='el' data-t='0.05' data-d='{max(dur - 0.3, 1):.2f}' data-a='draw'><svg class='full' viewBox='0 0 {W} {H}'>{cur}</svg></div>")
+
+
 def auto_poses(sc, n_beats):
     """Wolf reacts to the sentence he hears: question -> think, exclamation / number -> shock, closing line -> thumbs."""
     out = []
@@ -4267,11 +4508,11 @@ def auto_poses(sc, n_beats):
 def scene_page(i, sc, beats, dur, prev, wolf_files, pose_dims, font_head, font_css, sub_texts, narr, meta=None):
     """HTML of one scene + its sound events. prev = (last pose, last wolf x) of the previous scene or None."""
     meta = meta or {}
+    STYLE["v"], STYLE["lv"] = meta.get("v", 0), meta.get("lv", 0)
     S = Stage(beats, dur, narr)
     LAYOUTS[sc["layout"]](S, dict(sc["d"], title=sc.get("title", ""), keys=sc.get("keys", []), _no=meta.get("no", ""),
                                   no=meta.get("serial", "")), None)
-    if meta.get("stamp"):                                   # the red stamp lands on the key reveal of the reel
-        S.stamp(800, 560, S.t(1, 0.35) if len(beats) > 1 else max(dur * 0.42, 0.9))
+    add_fill(S, sc, meta, dur)
 
     wx = LAYOUT_WOLF_X.get(sc["layout"], 540)
     if sc["layout"] not in ("hook", "outro", "crowd"):
@@ -4456,9 +4697,8 @@ async def build(story, d, dst):
     assign_icons(story)
     font_head, font_css = font_setup(d)
     serial_no, counter_path = next_serial(story["hook"])
-    stamp_i = next((k for k, s in enumerate(scenes) if s["layout"] in ("bigstat", "compare", "graph")), None)
-    if stamp_i is None and n > 3:
-        stamp_i = n // 2
+    seed = int(hashlib.md5(story["hook"].encode()).hexdigest(), 16)
+    seen_layout = {}
     content_idx = {k: m for m, k in enumerate(range(1, n - 1), start=1)}
 
     # 1) voice: one request, cut back into sentences; every scene's length comes from its narration
@@ -4467,7 +4707,8 @@ async def build(story, d, dst):
     for i, sc in enumerate(scenes):
         audio.append(await build_scene_audio(
             i, sc["say"], d, min_total=MIN_DUR.get(sc["layout"], MIN_SCENE),
-            final_pause=END_PAUSE if i == n - 1 else SCENE_PAUSE, lead=OPENING_LEAD if i == 0 else 0.0))
+            final_pause=END_PAUSE if i == n - 1 else SCENE_PAUSE,
+            lead=OPENING_LEAD if i == 0 else (1.6 if sc["layout"] == "outro" else 0.0)))
     durs = [a[2] for a in audio]
     starts = [sum(durs[:i]) for i in range(n)]
     total = sum(durs)
@@ -4481,10 +4722,16 @@ async def build(story, d, dst):
         subs = [(txt, t0, t1) for (txt, t0, t1) in timing]
         last_j = len(timing) - 1
         fin = END_PAUSE if i == n - 1 else SCENE_PAUSE
-        narr = [(norm(txt), t0, max(t1 - chunk_pause(txt, j == last_j, fin), t0 + 0.3))
-                for j, (txt, t0, t1) in enumerate(timing)]
+        narr = []
+        for j, (txt, t0, t1) in enumerate(timing):
+            prof = voiced_profile(d / f"a{i:02d}_{j:02d}.wav")
+            iv = [(t0 + a_, t0 + b_) for a_, b_ in prof] if prof else None
+            end = iv[-1][1] if iv else max(t1 - chunk_pause(txt, j == last_j, fin), t0 + 0.3)
+            narr.append((norm(txt), iv[0][0] if iv else t0, end, iv))
+        occ = seen_layout.get(sc["layout"], 0)
+        seen_layout[sc["layout"]] = occ + 1
         meta = {"no": fix_persian(f"{content_idx[i]:02d}") if i in content_idx else "", "serial": serial_no,
-                "stamp": i == stamp_i}
+                "v": (seed + i * 3) % 4, "lv": (seed >> 5) + occ * 3 + i, "idx": content_idx.get(i), "total": n - 2}
         page, sfx, prev = scene_page(i, sc, beats, durs[i], prev, wolf_files, dims, font_head, font_css, subs, narr, meta)
         f = d / f"scene_{i:02d}.html"
         f.write_text(page, encoding="utf-8")
