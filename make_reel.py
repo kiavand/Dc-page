@@ -72,8 +72,21 @@ SFX_VOLUME = 0.14
 CRF_FINAL, PRESET_FINAL = 17, "veryfast"
 
 GEMINI_MODEL = "gemini-3.8-flash-tts"
-GEMINI_VOICE = "Algenib"
-GEMINI_STYLE = "Say in a friendly, warm and natural tone, in Iranian Persian (fa-IR)."
+GEMINI_VOICE = os.environ.get("GEMINI_VOICE", "").strip() or "Charon"   # deep, warm storyteller. Alternatives: Enceladus (breathy, whispery), Algenib (gravelly), Gacrux (mature)
+GEMINI_STYLE = ("Speak ONLY in Iranian Persian (Farsi, fa-IR), never in English. Voice: a warm, deep, mysterious storyteller, "
+                "low pitch, slow and intimate pace, as if sharing a secret with one listener; a slight hush on the "
+                "suspenseful words and a warm smile on the good news; every word clearly articulated, never robotic.")
+TTS_LANG = os.environ.get("TTS_LANG", "fa-IR").strip()                 # language hint sent to Gemini (set empty to disable)
+_LANG_STATE = {"on": bool(TTS_LANG)}
+
+
+def _speech_config():
+    cfg = {"voiceConfig": {"prebuiltVoiceConfig": {"voiceName": GEMINI_VOICE}}}
+    if _LANG_STATE["on"]:
+        cfg["languageCode"] = TTS_LANG
+    return cfg
+
+
 TTS_CACHE = os.environ.get("TTS_CACHE", "1") != "0"
 HOOK_SPEAK = True
 
@@ -251,12 +264,12 @@ def _gemini_request(text, api_key):
     prompt = ("Generate speech from the transcript below. Read the transcript exactly, without adding, "
               "removing or changing any word. Do not read the director's notes aloud. Leave a natural short pause "
               "at every line break and a slightly longer one at every blank line.\n\n"
-              f"### DIRECTOR'S NOTES\n{style}\n\n### TRANSCRIPT\n{text}")
+              f"### LANGUAGE\nThe transcript is Persian (Farsi, Iran). Speak only Persian.\n\n### DIRECTOR'S NOTES\n{style}\n\n### TRANSCRIPT\n{text}")
     payload = {
         "contents": [{"parts": [{"text": prompt}]}],
         "generationConfig": {
             "responseModalities": ["AUDIO"],
-            "speechConfig": {"voiceConfig": {"prebuiltVoiceConfig": {"voiceName": GEMINI_VOICE}}},
+            "speechConfig": _speech_config(),
         },
     }
     req = urllib.request.Request(
@@ -272,6 +285,9 @@ def _gemini_request(text, api_key):
         if e.code == 429:
             exhausted, retry = _quota_info(body)
             raise _RateLimited(exhausted, retry, body[:200]) from None
+        if e.code == 400 and _LANG_STATE["on"] and "language" in body.lower():
+            _LANG_STATE["on"] = False          # this model does not accept a language hint: retry without it
+            return _gemini_request(text, api_key)
         if e.code in (400, 401, 403, 404):
             raise TTSConfigError(f"Gemini HTTP {e.code}: {body[:300]}") from None
         raise RuntimeError(f"HTTP {e.code}: {body[:200]}") from None
@@ -3517,7 +3533,7 @@ class Stage:
         """The scene label: a paper 'file tab' with the page number; its look changes from scene to scene."""
         if text:
             tilt = (-1.4, 1.1, -0.8, 1.3)[int(re.sub(r"\D", "", str(no or "0").translate(_TO_EN)) or 0) % 4]
-            num = ""
+            num = f"<span class='no'>{esc(no)}</span>" if no else ""
             cls = ("", " t1", " t2", " t3")[STYLE["v"] % 4]
             self.add(f"<div class='pill{cls} fit' data-maxw='920' style='transform:rotate({tilt}deg)'>{num}<span>{esc(text)}</span></div>",
                      540, TITLE_Y, 0, 0.04, "flip", 0.55, fixed=True)
@@ -3618,7 +3634,7 @@ def beat_of(i, n_items, n_beats):
 # Every layout: L_xxx(S, d, ctx) draws into the Stage and returns nothing. d = scene data (already normalized).
 def L_hook(S, d, ctx):
     """Opening of the case file: serial tab, a whispered 'secret' line, then the hook word by word."""
-    no = ""
+    no = d.get("no", "")
     S.add(f"<div class='pill ol xs'>{esc(FILE_NAME)}<span class='no'>{esc(no)}</span></div>" if no
           else f"<div class='pill ol xs'>{esc(FILE_NAME)}</div>", 540, 250, 0, 0.0, "flip", 0.55, sfx=None, fixed=True)
     S.add(f"<div class='eyebrow'>{esc(SECRET_LINE)}</div>", 540, 450, 0, 0.35, "rise", 0.6, sfx=None, fixed=True)
