@@ -73,9 +73,11 @@ CRF_FINAL, PRESET_FINAL = 17, "veryfast"
 
 GEMINI_MODEL = "gemini-3.8-flash-tts"
 GEMINI_VOICE = os.environ.get("GEMINI_VOICE", "").strip() or "Charon"   # deep, warm storyteller. Alternatives: Enceladus (breathy, whispery), Algenib (gravelly), Gacrux (mature)
-GEMINI_STYLE = ("Speak ONLY in Iranian Persian (Farsi, fa-IR), never in English. Voice: a warm, deep, mysterious storyteller, "
-                "low pitch, slow and intimate pace, as if sharing a secret with one listener; a slight hush on the "
-                "suspenseful words and a warm smile on the good news; every word clearly articulated, never robotic.")
+GEMINI_STYLE = ("لحن: راوی گرم، عمیق و مرموز؛ آهسته و صمیمی، مثل کسی که ماجرایی شگفت‌انگیز را فقط برای یک شنونده تعریف می‌کند؛ "
+                "روی کلمه‌های هیجان‌انگیز کمی نجوا و روی خبرهای خوب لبخند در صدا؛ تلفظ شفاف و فارسی ایرانی؛ هرگز رباتی و یکنواخت نخوان.")
+TTS_PROMPT_HEAD = ("متن زیر را بخوان. این متن فارسی (ایران) است؛ فقط و فقط به زبان فارسی صحبت کن و هرگز انگلیسی نخوان. "
+                   "دقیقاً همین متن را بخوان، بدون اضافه کردن، حذف کردن یا تغییر هیچ کلمه‌ای. یادداشت کارگردان را بلند نخوان. "
+                   "در هر خط‌شکن مکث کوتاه و در هر خط خالی مکث کمی بلندتر بگذار.\n\n### یادداشت کارگردان\n")
 TTS_LANG = os.environ.get("TTS_LANG", "fa-IR").strip()                 # language hint sent to Gemini (set empty to disable)
 _LANG_STATE = {"on": bool(TTS_LANG)}
 
@@ -96,7 +98,8 @@ CTA_ITEMS = (("user_plus", "فالو کن"), ("bookmark", "ذخیره کن"), ("
 CTA_SPEECH = "اگه به دردت خورد، ذخیره کن و برای دوستت بفرست."
 TEASER = "پرونده رو باز کن"
 FILE_NAME = "پرونده‌ی استمرار"          # case-file identity: every reel is a numbered file
-SECRET_LINE = "شسس… یه راز بهت بگم"        # whispered opener of every hook (the wolf puts a finger on his lips)
+TEASERS = ("باورت نمی‌شه!", "این یکی دیوانه‌کننده‌ست!", "صبر کن ببینم...", "جدی می‌گم، شوکه می‌شی!", "اینو احتمالاً نمی‌دونستی!",
+           "این واقعاً عجیبه!", "حواست رو جمع کن!", "یه چیز غیرقابل‌باور!")   # fallback surprise lines above the hook
 STAMP_TEXT = "فاش شد"                     # the red stamp that lands on the key reveal of the reel
 LESSON_LABEL = "درس امروز"
 ASK_DEFAULT = "نظرت چیه؟ توی کامنت بنویس."
@@ -261,10 +264,7 @@ def _quota_info(body):
 
 def _gemini_request(text, api_key):
     style = os.environ.get("GEMINI_TTS_STYLE", "").strip() or GEMINI_STYLE
-    prompt = ("Generate speech from the transcript below. Read the transcript exactly, without adding, "
-              "removing or changing any word. Do not read the director's notes aloud. Leave a natural short pause "
-              "at every line break and a slightly longer one at every blank line.\n\n"
-              f"### LANGUAGE\nThe transcript is Persian (Farsi, Iran). Speak only Persian.\n\n### DIRECTOR'S NOTES\n{style}\n\n### TRANSCRIPT\n{text}")
+    prompt = (TTS_PROMPT_HEAD + f"{style}\n\n### متن (فقط همین را بخوان)\n{text}")
     payload = {
         "contents": [{"parts": [{"text": prompt}]}],
         "generationConfig": {
@@ -3318,11 +3318,13 @@ POSE_ALIAS = {"hello": "wave", "greet": "wave", "ok": "thumbs", "approve": "thum
               "advice": "tip", "doubt": "skeptic", "heart": "love", "thanks": "love"}
 POSE_FALLBACK = {"love": ("thumbs", "laugh"), "skeptic": ("smug", "think"), "celebrate": ("laugh", "idea", "thumbs"),
                  "panic": ("shock",), "shock": ("panic",), "secret": ("tip", "smug"), "coffee": ("smug", "thumbs")}
-LAYOUT_POSE = {"hook": "secret", "outro": "love", "compare": "present", "checklist": "smug", "bigstat": "shock",
+LAYOUT_POSE = {"hook": "shock", "outro": "love", "compare": "present", "checklist": "smug", "bigstat": "shock",
                "graph": "present", "steps": "tip", "bars": "present", "quote": "idea", "crowd": "skeptic",
-               "timeline": "watch", "loop": "think", "icon": "tip", "example": "tip"}
+               "timeline": "watch", "loop": "think", "icon": "tip", "example": "tip", "ring": "shock", "iceberg": "think", "venn": "think", "pyramid": "present",
+               "chat": "skeptic", "calendar": "celebrate", "spectrum": "tip"}
 LAYOUT_WOLF_X = {"hook": 540, "outro": 540, "compare": 540, "checklist": 200, "bigstat": 200, "graph": 190,
-                 "steps": 190, "bars": 190, "quote": 870, "crowd": 540, "timeline": 200, "loop": 190, "icon": 870, "example": 190}
+                 "steps": 190, "bars": 190, "quote": 870, "crowd": 540, "timeline": 200, "loop": 190, "icon": 870, "example": 190, "ring": 190, "iceberg": 190, "venn": 190, "pyramid": 190, "chat": 190,
+                 "calendar": 190, "spectrum": 190}
 
 
 def find_wolf_files():
@@ -3633,23 +3635,42 @@ def beat_of(i, n_items, n_beats):
 # ------------------------------------------------------------------ layouts
 # Every layout: L_xxx(S, d, ctx) draws into the Stage and returns nothing. d = scene data (already normalized).
 def L_hook(S, d, ctx):
-    """Opening of the case file: serial tab, a whispered 'secret' line, then the hook word by word."""
+    """Opening of the case file: serial tab, a surprise line that is different in every reel, then the hook word by word.
+    The hook has three looks (plain / taped note / framed with a giant ghost glyph) chosen per video."""
     no = d.get("no", "")
     S.add(f"<div class='pill ol xs'>{esc(FILE_NAME)}<span class='no'>{esc(no)}</span></div>" if no
           else f"<div class='pill ol xs'>{esc(FILE_NAME)}</div>", 540, 250, 0, 0.0, "flip", 0.55, sfx=None, fixed=True)
-    S.add(f"<div class='eyebrow'>{esc(SECRET_LINE)}</div>", 540, 450, 0, 0.35, "rise", 0.6, sfx=None, fixed=True)
-    text = d.get("text", "")
-    clean = fix_persian(strip_marks(text))
+    S.add(f"<div class='eyebrow'>{esc(d.get('teaser') or TEASERS[0])}</div>", 540, 450, 0, 0.35, "rise", 0.6, sfx=None, fixed=True)
+    clean = fix_persian(strip_marks(d.get("text", "")))
     lines = wrap_words(clean, 15)[:4] or [""]
     hl = fix_persian(strip_marks(d.get("hl", "")))
     if not hl:
         words = [w for w in re.split(r"\s+", clean) if len(re.sub(r"[^\w]", "", w)) >= 4]
         hl = max(words, key=len) if words else ""
     fs = 118 if max(len(l) for l in lines) <= 12 else 104
-    words_el(S, clean, [hl], 540, 790 - (len(lines) - 1) * 8, f"font-weight:900;font-size:{fs}px;line-height:1.42;text-align:center",
-             15, base=0.45, fixed=True)
+    hv = d.get("_hv", 0) % 3
+    cy = 790 - (len(lines) - 1) * 8
+    if hv == 1:                                              # headline on a taped paper note (dark ink)
+        h = 150 + 128 * len(lines)
+        S.add(f"<div class='note' style='position:relative;width:900px;height:{h}px;transform:rotate(-1.6deg)'><div style='position:absolute;"
+              f"left:50%;top:-24px;width:200px;height:46px;margin-left:-100px;background:rgba(217,178,90,.7);transform:rotate(2deg)'></div></div>",
+              540, cy + 20, 0, 0.3, "drop", 0.55, fixed=True)
+        words_el(S, clean, [hl], 540, cy + 20, f"font-weight:900;font-size:{fs - 10}px;line-height:1.42;text-align:center;color:#16120b",
+                 15, base=0.5, fixed=True, dark=True)
+    else:
+        if hv == 2:                                          # framed, with a giant ghost glyph behind
+            glyph = "؟" if "؟" in text_q(d) else ("!" if "!" in text_q(d) else "؟")
+            S.add(f"<div class='ghostw' style='font-size:760px;line-height:1'>{glyph}</div>", 540, cy, 0, 0.1, "ghost", 1.2,
+                  sfx=None, fixed=True, extra="data-o='0.10'")
+            S.add(fbox(940, 150 + 128 * len(lines)), 540, cy + 10, 0, 0.3, "fade", 0.5, sfx=None, fixed=True)
+        words_el(S, clean, [hl], 540, cy, f"font-weight:900;font-size:{fs}px;line-height:1.42;text-align:center",
+                 15, base=0.5, fixed=True)
     S.add(f"<div class='pill ol sm'>{esc(TEASER)} &#8595;</div>", 540, 1120, len(S.beats) - 1 if len(S.beats) > 1 else 0,
           1.2 if len(S.beats) == 1 else 0.2, "flip", 0.5, fixed=True)
+
+
+def text_q(d):
+    return fix_persian(strip_marks(d.get("text", "")))
 
 
 def L_outro(S, d, ctx):
@@ -4018,9 +4039,157 @@ def L_example(S, d, ctx):
         S.add(badge(d["icon"], 150), 160, cy + h // 2 - 20, 0, 0.5, "stamp", 0.55, ink=True, fl=True)
 
 
+def _arc(cx, cy, r, f):
+    f = max(0.002, min(f, 0.998))
+    a = 2 * math.pi * f
+    return f"M{cx} {cy - r} A{r} {r} 0 {1 if f > 0.5 else 0} 1 {cx + r * math.sin(a):.1f} {cy - r * math.cos(a):.1f}"
+
+
+def L_ring(S, d, ctx):
+    """A percentage as a progress ring that fills while the number counts up."""
+    S.title(d["title"], d.get("_no"))
+    cx, cy, R = 540, 800, 190
+    S.svg(f"<circle cx='{cx}' cy='{cy}' r='{R}' fill='none' stroke='rgba(217,178,90,.18)' stroke-width='30'/>", 0, 0.1, "fade", 0.5)
+    dd = max(min(S.dur - 1.8, 2.4), 1.0)
+    S.svg(f"<path class='dr' pathLength='1' d='{_arc(cx, cy, R, d['pct'] / 100)}' style='stroke:#f3d98b;stroke-width:30;fill:none;"
+          f"stroke-linecap:round' data-dt='0' data-dd='{dd:.2f}'/>", 0, 0.35, "draw", dd + 0.1)
+    vh, counts = value_html(d["text"], "big", fit=False)
+    S.add(f"<div style='transform:scale(.68)'>{vh}</div>", cx, cy, 0, 0.35, "pop", 0.5, sfx="ding", extra=f"data-cnt='{dd:.1f}'" if counts else "")
+    if d.get("label"):
+        S.add(pill(d["label"], "sm"), cx, cy + R + 100, 1 if len(S.beats) > 1 else 0, 0.1 if len(S.beats) > 1 else 0.9, "flip", 0.5)
+    if d.get("caption"):
+        S.add(f"<div class='eyebrow' style='font-size:40px'>{esc(d['caption'])}</div>", cx, cy + R + 190, len(S.beats) - 1, 0.3, "rise", 0.5, sfx=None)
+
+
+def L_iceberg(S, d, ctx):
+    """The visible tip versus the hidden mass under the water line."""
+    S.title(d["title"], d.get("_no"))
+    wl = 700
+    wave = "M60 700 " + " ".join("q20 -14 40 0 t40 0" for _ in range(12))
+    S.svg(f"<rect x='60' y='{wl}' width='960' height='500' fill='rgba(217,178,90,.055)'/>", 0, 0.05, "fade", 0.6)
+    S.svg(path_el(wave, 0, 0.9, "st"), 0, 0.1, "draw", 1.0)
+    tip = "M430 700 L520 560 L565 605 L615 520 L690 700 Z"
+    base = "M330 700 L750 700 L815 845 L700 1040 L560 1135 L425 1020 L300 850 Z"
+    t_top = S.tb(d["top"], 0, 2)
+    t_bot = S.tb(d["bottom"], 1, 2)
+    S.svg(f"<path class='st dr' pathLength='1' d='{tip}' style='fill:rgba(245,239,226,.14)' data-dt='0' data-dd='0.8' data-fill='1'/>", t_top, 0, "draw", 1.0)
+    S.add(pill(d["top"], "sm"), 830, 560, t_top, 0.3, "flip", 0.5)
+    S.svg(f"<path class='st dr' pathLength='1' d='{base}' style='fill:rgba(217,178,90,.12)' data-dt='0' data-dd='1.1' data-fill='1'/>", t_bot, 0, "draw", 1.3)
+    S.add(pill(d["bottom"], "ol sm"), 540, 770, t_bot, 0.35, "flip", 0.5)
+    for k, it in enumerate(d.get("items", [])[:3]):
+        S.add(f"<div class='txt' style='font-size:38px;color:#f3d98b'>{esc(it)}</div>", 540, 860 + k * 74, S.tb(it, k + 1, 4), 0.0, "rise", 0.45, sfx="pop")
+
+
+def L_venn(S, d, ctx):
+    """Two overlapping circles: what each has, and what they share in the middle."""
+    S.title(d["title"], d.get("_no"))
+    r, cy = 195, 820
+    ta, tb_, tc = S.tb(d["a"], 0, 3), S.tb(d["b"], 1, 3), S.tb(d["both"], 2, 3)
+    S.svg(f"<circle class='st dr' pathLength='1' cx='410' cy='{cy}' r='{r}' style='fill:rgba(245,239,226,.08)' data-dt='0' data-dd='0.9' data-fill='1'/>", ta, 0, "draw", 1.0)
+    S.svg(f"<circle class='st dr' pathLength='1' cx='670' cy='{cy}' r='{r}' style='fill:rgba(217,178,90,.12)' data-dt='0' data-dd='0.9' data-fill='1'/>", tb_, 0, "draw", 1.0)
+    S.add(f"<div class='txt' style='font-size:42px;width:200px;white-space:normal;font-weight:800'>{esc(d['a'])}</div>", 330, cy, ta, 0.4, "rise", 0.45)
+    S.add(f"<div class='txt' style='font-size:42px;width:200px;white-space:normal;font-weight:800'>{esc(d['b'])}</div>", 750, cy, tb_, 0.4, "rise", 0.45)
+    S.ripple(540, cy, tc, 0.0, 150, fixed=False)
+    S.add(f"<div class='pill t2 xs fit' data-maxw='190' style='white-space:normal;text-align:center'>{esc(d['both'])}</div>", 540, cy, tc, 0.0, "stamp", 0.5, sfx="ding")
+
+
+def L_pyramid(S, d, ctx):
+    """Levels stacked into a pyramid (top = most special)."""
+    S.title(d["title"], d.get("_no"))
+    lv = d["levels"][:5]
+    n = len(lv)
+    h = min(130, 640 // n)
+    top, k = 520, 430 / (n * h)
+    for i, text in enumerate(lv):
+        y0, y1 = top + i * h, top + (i + 1) * h - 8
+        w0, w1 = max((y0 - top) * k, 0), (y1 - top) * k
+        poly = f"M{540 - w0:.0f} {y0} L{540 + w0:.0f} {y0} L{540 + w1:.0f} {y1} L{540 - w1:.0f} {y1} Z"
+        b = S.tb(text, i, n)
+        S.svg(f"<path class='st dr' pathLength='1' d='{poly}' style='fill:rgba(217,178,90,{0.07 + 0.05 * i:.2f})' data-dt='0' data-dd='0.6' data-fill='1'/>",
+              b, 0, "draw", 0.8, sfx="pop")
+        S.add(f"<div class='txt fit' data-maxw='{int(w1 * 2 - 40)}' style='font-size:38px;font-weight:800'>{esc(text)}</div>",
+              540, (y0 + y1) // 2, b, 0.25, "rise", 0.4, sfx=None)
+
+
+def L_chat(S, d, ctx):
+    """A short chat: bubbles on two sides, each preceded by a typing indicator."""
+    S.title(d["title"], d.get("_no"))
+    msgs = d["messages"][:5]
+    y = 560
+    for i, m in enumerate(msgs):
+        lines = wrap_words(fix_persian(strip_marks(m["text"])), 24)[:3]
+        h = 56 + 54 * len(lines)
+        mine = m.get("who") == "me"
+        x = 410 if mine else 670
+        t = S.tb(m["text"], i, len(msgs))
+        yc = y + h // 2
+        dots = (f"<div class='note' style='padding:6px 26px 0;border-radius:30px;font-size:46px;font-weight:900;letter-spacing:6px'>···</div>")
+        S.add(dots, x, yc, float(max(S.t(t) - 0.5, 0.05)), 0.0, "pop", 0.3, sfx=None, end=S.t(t))
+        style = ("background:rgba(217,178,90,.16);border:2px solid #d9b25a;color:#f5efe2;border-radius:30px 30px 6px 30px" if mine
+                 else "background:linear-gradient(180deg,#f4ebd8,#e6d9bb);color:#16120b;border-radius:30px 30px 30px 6px")
+        S.add(f"<div style='width:600px;padding:22px 34px;box-sizing:border-box;font-weight:700;font-size:40px;line-height:1.55;"
+              f"white-space:normal;text-align:right;{style}'>{'<br>'.join(html.escape(l) for l in lines)}</div>", x, yc, t, 0.0, "rise", 0.4, sfx="pop")
+        y += h + 26
+
+
+def L_calendar(S, d, ctx):
+    """A month grid that fills with gold day by day: the 'streak' of consistency (red X = a missed day)."""
+    S.title(d["title"], d.get("_no"))
+    total = min(d["total"], 35)
+    done = min(d["done"], total)
+    miss = set(d.get("miss", []))
+    cols, cell, gap = 7, 104, 12
+    rows = math.ceil(total / cols)
+    x0 = 540 - (cols * (cell + gap) - gap) / 2
+    y0 = 560
+    base = "".join(f"<rect x='{x0 + (cols - 1 - c) * (cell + gap):.0f}' y='{y0 + r * (cell + gap)}' width='{cell}' height='{cell}' rx='14' fill='none' "
+                   f"stroke='rgba(217,178,90,.35)' stroke-width='2'/>" for k in range(total) for r, c in [divmod(k, cols)])
+    S.svg(base, 0, 0.1, "fade", 0.6)
+    t_start = S.t(0, 0.6)
+    t_end = max(S.dur - 1.6, t_start + 1.5)
+    for k in range(total):
+        r, c = divmod(k, cols)
+        x = x0 + cell / 2 + (cols - 1 - c) * (cell + gap)
+        y = y0 + cell / 2 + r * (cell + gap)
+        t = t_start + (t_end - t_start) * k / max(total - 1, 1)
+        if k < done and (k + 1) not in miss:
+            inner = (f"<div style='width:{cell}px;height:{cell}px;border-radius:14px;background:linear-gradient(180deg,#f6e19a,#d9b25a);"
+                     f"display:flex;align-items:center;justify-content:center;font-weight:900;font-size:44px;color:#16120b'>{fix_persian(str(k + 1))}</div>")
+            S.add(inner, x, y, float(t), 0.0, "pop", 0.3, sfx="pop" if k % 4 == 0 else None)
+        elif (k + 1) in miss:
+            S.add(f"<div style='width:{cell}px;height:{cell}px;border-radius:14px;border:2px solid #e0634a;display:flex;align-items:center;"
+                  f"justify-content:center'>{mark_svg('cross', 54)}</div>", x, y, float(t), 0.0, "stamp", 0.35, sfx=None)
+    if d.get("caption"):
+        S.add(pill(d["caption"], "sm"), 540, y0 + rows * (cell + gap) + 70, float(t_end), 0.0, "flip", 0.5, sfx="ding")
+
+
+def L_spectrum(S, d, ctx):
+    """A spectrum between two poles; a gold pin slides to where the truth (or you) sits."""
+    S.title(d["title"], d.get("_no"))
+    y, xl, xr = 860, 160, 920
+    S.svg(path_el(f"M{xl} {y} H{xr}", 0, 0.9) + "".join(f"<path class='st' d='M{xl + (xr - xl) * q / 4:.0f} {y - 18} V{y + 18}'/>" for q in range(5)),
+          0, 0.1, "draw", 1.0)
+    S.add(pill(d["left"], "sm"), xl + 40, y + 100, S.tb(d["left"], 0, 2), 0.0, "flip", 0.45)
+    S.add(pill(d["right"], "sm"), xr - 40, y + 100, S.tb(d["right"], 1, 2), 0.0, "flip", 0.45)
+    x_end = xl + (xr - xl) * d["pos"]
+    t0 = S.t(len(S.beats) // 2 if len(S.beats) > 1 else 0, 0.3)
+    keys = []
+    for i in range(21):
+        u = i / 20
+        e = 1 - (1 - u) ** 3
+        keys.append([round(t0 + 1.4 * u, 3), round(540 + (x_end - 540) * e, 1), y - 62, 0])
+    pin = ("<svg width='76' height='110' viewBox='0 0 76 110'><circle cx='38' cy='38' r='28' fill='#f3d98b' stroke='#16120b' stroke-width='5'/>"
+           "<path d='M38 66 L38 104' stroke='#f3d98b' stroke-width='7' stroke-linecap='round'/></svg>")
+    S.items.append(f"<div class='el' data-t='{t0}' data-d='0.3' data-a='move' data-k='{json.dumps(keys)}'><div class='c'>{pin}</div></div>")
+    S.sfx.append((t0, "whoosh"))
+    if d.get("label"):
+        S.add(f"<div class='tag'>{esc(d['label'])}</div>", x_end, y - 190, float(t0 + 1.4), 0.0, "stamp", 0.45, sfx="ding")
+
+
 LAYOUTS = {"hook": L_hook, "outro": L_outro, "compare": L_compare, "checklist": L_checklist, "bigstat": L_bigstat,
            "graph": L_graph, "steps": L_steps, "bars": L_bars, "quote": L_quote, "crowd": L_crowd,
-           "timeline": L_timeline, "loop": L_loop, "icon": L_icon, "example": L_example}
+           "timeline": L_timeline, "loop": L_loop, "icon": L_icon, "example": L_example, "ring": L_ring, "iceberg": L_iceberg, "venn": L_venn,
+           "pyramid": L_pyramid, "chat": L_chat, "calendar": L_calendar, "spectrum": L_spectrum}
 
 
 # ------------------------------------------------------------------ storyboard: validation + local fallback director
@@ -4028,7 +4197,7 @@ CURVES = ("up", "flat", "down", "wave")
 MARKS_OK = ("check", "cross", "none")
 STOP_START = {"و", "اما", "ولی", "پس", "که", "این", "آن", "یک", "برای", "چون", "اگر", "هر", "همه", "ما", "تو", "من",
               "آیا", "وقتی", "ولی", "یعنی", "حالا", "خب", "بعد"}
-MIN_DUR = {"example": 3.4, "hook": 2.4, "outro": 4.2, "graph": 5.2, "timeline": 4.2, "loop": 4.2, "steps": 3.6, "bigstat": 3.2,
+MIN_DUR = {"calendar": 5.0, "chat": 4.2, "ring": 3.6, "iceberg": 4.2, "spectrum": 3.8, "pyramid": 3.8, "venn": 3.4, "example": 3.4, "hook": 2.4, "outro": 4.2, "graph": 5.2, "timeline": 4.2, "loop": 4.2, "steps": 3.6, "bigstat": 3.2,
            "compare": 3.2, "checklist": 3.4, "bars": 3.4, "crowd": 3.2}
 
 
@@ -4150,6 +4319,51 @@ def _norm_scene(sc):
             d.update(nodes=nodes[:4], icon=_icon(data.get("icon")))
         else:
             layout = "icon"
+    elif layout == "ring":
+        n_ = _num(data.get("value"))
+        if n_ is not None and 0 <= n_ <= 100:
+            d.update(pct=n_, text=fix_persian(f"{n_:g}") + "٪", label=_s(data.get("label"), 26), caption=_s(data.get("caption"), 40))
+        else:
+            layout = "icon"
+    elif layout == "iceberg":
+        if data.get("top") and data.get("bottom"):
+            d.update(top=_s(data["top"], 20), bottom=_s(data["bottom"], 22),
+                     items=[_s(x, 22) for x in (data.get("items") or []) if x][:3])
+        else:
+            layout = "icon"
+    elif layout == "venn":
+        if data.get("a") and data.get("b") and data.get("both"):
+            d.update(a=_s(data["a"], 14), b=_s(data["b"], 14), both=_s(data["both"], 12))
+        else:
+            layout = "icon"
+    elif layout == "pyramid":
+        lv = [_s(x if isinstance(x, str) else (x or {}).get("text", ""), 18) for x in (data.get("levels") or [])]
+        lv = [x for x in lv if x]
+        if len(lv) >= 2:
+            d["levels"] = lv[:5]
+        else:
+            layout = "icon"
+    elif layout == "chat":
+        ms = [{"who": "me" if str(m.get("who", "")).lower() in ("me", "من") else "other", "text": _s(m.get("text"), 70)}
+              for m in (data.get("messages") or []) if isinstance(m, dict) and m.get("text")]
+        if len(ms) >= 2:
+            d["messages"] = ms[:5]
+        else:
+            layout = "icon"
+    elif layout == "calendar":
+        tot, dn = _num(data.get("total")), _num(data.get("done"))
+        if tot and dn is not None and 7 <= tot <= 35:
+            d.update(total=int(tot), done=int(dn), caption=_s(data.get("caption"), 30),
+                     miss=[int(x) for x in (data.get("miss") or []) if str(x).isdigit()][:6])
+        else:
+            layout = "icon"
+    elif layout == "spectrum":
+        pos = _num(data.get("pos"))
+        if data.get("left") and data.get("right") and pos is not None:
+            d.update(left=_s(data["left"], 14), right=_s(data["right"], 14), pos=min(max(pos / 100 if pos > 1 else pos, 0.05), 0.95),
+                     label=_s(data.get("label"), 18))
+        else:
+            layout = "icon"
     elif layout == "example":
         if data.get("text"):
             d.update(text=_s(data["text"], 110), label=_s(data.get("label"), 14) or "مثال", icon=_icon(data.get("icon")))
@@ -4188,8 +4402,9 @@ def normalize_story(raw):
         raise ValueError("storyboard has no usable scenes")
     if not hook:
         hook = clip(re.split(r"[.؟?!]", scenes[0]["say"][0])[0], 80)
-    first = {"layout": "hook", "title": "", "say": [hook], "pose": "secret", "poses": [], "keys": [],
-             "d": {"text": hook, "hl": _s(raw.get("hl"), 20)}}
+    seed = int(hashlib.md5(hook.encode()).hexdigest(), 16)
+    first = {"layout": "hook", "title": "", "say": [hook], "pose": pose_name(raw.get("hook_pose"), "hook"), "poses": [], "keys": [],
+             "d": {"text": hook, "hl": _s(raw.get("hl"), 20), "teaser": _s(raw.get("teaser"), 34) or TEASERS[seed % len(TEASERS)]}}
     last = {"layout": "outro", "title": "", "say": [CTA_SPEECH] if CTA_SPEECH else ["."], "pose": "love", "poses": [], "keys": [],
             "d": {"text": SLOGAN, "lesson": _s(raw.get("lesson"), 90), "question": _s(raw.get("question"), 60) or ASK_DEFAULT}}
     return {"hook": hook, "tag": _s(raw.get("tag"), 20) or "آموزشی", "scenes": [first] + scenes + [last]}
@@ -4293,7 +4508,22 @@ def _digits_of(s):
     return set(re.findall(r"\d+", str(s).translate(str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789"))))
 
 
-def build_story(groups, plan=None, hook="", hl="", tag=""):
+TOOLKITS = (   # every reel is given one of these sets of scene tools, so reels differ from the first to the last scene
+    ("bigstat", "example", "timeline", "loop", "chat", "pyramid", "quote", "icon"),
+    ("ring", "iceberg", "steps", "crowd", "spectrum", "quote", "icon", "example"),
+    ("calendar", "venn", "bars", "example", "bigstat", "checklist", "icon", "quote"),
+    ("chat", "spectrum", "timeline", "ring", "quote", "compare", "example", "icon"),
+    ("iceberg", "pyramid", "calendar", "crowd", "steps", "icon", "bigstat", "venn"),
+    ("venn", "loop", "ring", "chat", "checklist", "graph", "quote", "icon"),
+)
+LAYOUT_CAP = {"graph": 1, "compare": 1, "checklist": 1, "bars": 1}     # at most this many scenes per reel (others: 2)
+
+
+def pick_toolkit(seed_text):
+    return list(TOOLKITS[int(hashlib.md5(seed_text.encode()).hexdigest(), 16) % len(TOOLKITS)])
+
+
+def build_story(groups, plan=None, hook="", hl="", tag="", allowed=None):
     """groups (made by split_scenes) + the AI's visual plan -> storyboard. The narration always comes from `groups`,
     so no word can be lost; a scene whose AI plan is missing or invalid gets the local director instead.
     Returns (story, number of scenes that use the AI plan)."""
@@ -4306,7 +4536,8 @@ def build_story(groups, plan=None, hook="", hl="", tag=""):
     allowed = {str(n) for n in range(0, 11)}
     for g in groups:
         allowed |= _digits_of(" ".join(g))
-    scenes, prev, used_ai = [], None, 0
+    scenes, prev, used_ai, count = [], None, 0, {}
+    allowed = set(allowed or LAYOUTS) | {"icon"}
     for k, g in enumerate(groups, start=1):
         raw, sc = None, planned.get(k)
         if sc:
@@ -4317,11 +4548,18 @@ def build_story(groups, plan=None, hook="", hl="", tag=""):
                 if isinstance(cand["data"], dict) else []
             ok_digits = _digits_of(json.dumps([cand["title"], check], ensure_ascii=False)) <= allowed
             n_ = _norm_scene(cand) if ok_digits else None
-            if n_ and n_["layout"] == str(cand["layout"]).strip().lower() and not (n_["layout"] == prev and n_["layout"] != "icon"):
+            ly = n_["layout"] if n_ else None
+            if (n_ and ly == str(cand["layout"]).strip().lower() and not (ly == prev and ly != "icon") and ly in allowed
+                    and count.get(ly, 0) < LAYOUT_CAP.get(ly, 2)):
                 raw, used_ai = cand, used_ai + 1
         if raw is None:
             raw = heuristic_scene(g, k - 1, prev)
+            if raw["layout"] not in allowed or count.get(raw["layout"], 0) >= LAYOUT_CAP.get(raw["layout"], 2):
+                keys_ = raw.get("keys") or []
+                raw = {"layout": "icon", "title": raw["title"], "say": g, "keys": keys_,
+                       "data": {"label": keys_[0]["word"] if keys_ else raw["title"]}}
         prev = raw["layout"]
+        count[prev] = count.get(prev, 0) + 1
         scenes.append(raw)
     lesson = _s((plan or {}).get("lesson"), 90)
     if not lesson and groups:                       # no AI lesson: the closing sentence of the text becomes the lesson
@@ -4330,7 +4568,8 @@ def build_story(groups, plan=None, hook="", hl="", tag=""):
         pick = clauses[-1] if clauses and len(clauses[-1].split()) >= 4 else last
         lesson = clip(" ".join(pick.split()[:12]), 90)
     question = _s((plan or {}).get("question"), 60) or ASK_DEFAULT
-    return {"hook": hook, "hl": hl, "tag": tag or "آموزشی", "lesson": lesson, "question": question, "scenes": scenes}, used_ai
+    return {"hook": hook, "hl": hl, "tag": tag or "آموزشی", "lesson": lesson, "question": question,
+            "teaser": _s((plan or {}).get("teaser"), 34), "hook_pose": (plan or {}).get("hook_pose"), "scenes": scenes}, used_ai
 
 
 def heuristic_story(text, hook=""):
@@ -4527,7 +4766,7 @@ def scene_page(i, sc, beats, dur, prev, wolf_files, pose_dims, font_head, font_c
     STYLE["v"], STYLE["lv"] = meta.get("v", 0), meta.get("lv", 0)
     S = Stage(beats, dur, narr)
     LAYOUTS[sc["layout"]](S, dict(sc["d"], title=sc.get("title", ""), keys=sc.get("keys", []), _no=meta.get("no", ""),
-                                  no=meta.get("serial", "")), None)
+                                  no=meta.get("serial", ""), _hv=meta.get("hv", 0)), None)
     add_fill(S, sc, meta, dur)
 
     wx = LAYOUT_WOLF_X.get(sc["layout"], 540)
@@ -4747,7 +4986,7 @@ async def build(story, d, dst):
         occ = seen_layout.get(sc["layout"], 0)
         seen_layout[sc["layout"]] = occ + 1
         meta = {"no": fix_persian(f"{content_idx[i]:02d}") if i in content_idx else "", "serial": serial_no,
-                "v": (seed + i * 3) % 4, "lv": (seed >> 5) + occ * 3 + i, "idx": content_idx.get(i), "total": n - 2}
+                "v": (seed + i * 3) % 4, "lv": (seed >> 5) + occ * 3 + i, "hv": (seed >> 9) % 3, "idx": content_idx.get(i), "total": n - 2}
         page, sfx, prev = scene_page(i, sc, beats, durs[i], prev, wolf_files, dims, font_head, font_css, subs, narr, meta)
         f = d / f"scene_{i:02d}.html"
         f.write_text(page, encoding="utf-8")
