@@ -34,7 +34,7 @@ import urllib.request
 from pathlib import Path
 
 from make_reel import (EXIT_CONFIG, EXIT_QUOTA, ICONS, LAYOUTS, POSE_ORDER, UA, clip, fix_persian,
-                       build_story, heuristic_story, norm, normalize_story, sentences, split_scenes, story_text, strip_marks)
+                       build_story, heuristic_story, pick_toolkit, norm, normalize_story, sentences, split_scenes, story_text, strip_marks)
 
 TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
 CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
@@ -133,8 +133,10 @@ DIRECTOR_PROMPT = f"""تو کارگردان تصویریِ ویدیوهای آم
 ۳. "keys": ۱ تا ۳ کلمه‌ی کلیدی مهم صحنه، دقیقاً با همان املای متن صحنه (یک کلمه یا دو کلمه)، به ترتیب گفته شدن؛
    هر کدام با "icon" مناسب (اختیاری). این کلمات به‌صورت تصویر + برچسب ظاهر می‌شوند، پس اسم‌ها و مفاهیم تصویری‌پذیر
    انتخاب کن (اختاپوس، قلب، خون، مغز، پول، زمان ...) نه فعل و قید.
-۴. تنوع: دو صحنه پشت‌سرهم layout یکسان نداشته باشند (به‌جز icon)، و در ویدیوی بلند حداقل ۵ layout مختلف استفاده شود.
-   دیاگرام را از روی معنای صحنه انتخاب کن (مقایسه ← compare، فهرست یا چند مورد ← checklist یا steps،
+۴. تنوع: ابزارهای مجاز همین ویدیو فقط اینهاست: @@TOOLKIT@@
+   فقط از همین‌ها استفاده کن. دو صحنه پشت‌سرهم layout یکسان نداشته باشند (به‌جز icon)، هر ابزار حداکثر دو بار، و ابزارهای
+   graph، compare، checklist و bars حداکثر یک بار در کل ویدیو. هدف این است که هر ویدیو از ابتدا تا انتها با ویدیوهای دیگر فرق کند.
+   دیاگرام را از روی معنای صحنه انتخاب کن (مقایسه یا دو وجه ← compare، درست و غلط ← checklist، مثال واقعی ← example، فهرست مرحله‌ای ← steps،
    عدد مهم ← bigstat، رشد/افت/روند ← graph، مقایسه مقدار ← bars، جمله‌ی کلیدی/قانون ← quote،
    واکنش مردم ← crowd، زمان‌بندی ← timeline، چرخه ← loop، مفهوم کلی ← icon).
 ۵. برچسب‌ها کوتاه (حداکثر ۳ کلمه). عدد و آمار فقط اگر در متن همان صحنه هست؛ هرگز عدد جدید نساز.
@@ -145,7 +147,8 @@ DIRECTOR_PROMPT = f"""تو کارگردان تصویریِ ویدیوهای آم
    با احساس صحنه هماهنگ باشد و پشت‌سرهم تکراری نباشد. برای صحنه‌های چندجمله‌ای می‌توانی "poses" (حالت جمله‌های بعدی) بدهی.
 ۷. "lesson": درس امروز، یک جمله‌ی کوتاه و ماندگار (حداکثر ۱۲ کلمه) که نتیجه‌ی کل متن است؛
    "question": یک سؤال کوتاه (حداکثر ۹ کلمه) که بیننده را به نوشتن کامنت دعوت کند و به همین موضوع مربوط باشد.
-   هوک را بدون «شسس» بنویس؛ سیستم خودش آن را به‌صورت یک پچ‌پچ تصویری قبلش می‌گذارد.
+   "teaser": یک جمله‌ی تعجب‌برانگیز بسیار کوتاه (۲ تا ۵ کلمه) که بالای هوک نشان داده می‌شود، مثل «باورت نمی‌شه!» یا «این یکی دیوانه‌کننده‌ست!»؛
+   برای هر ویدیو متفاوت و متناسب با موضوع. "hook_pose": حالت گرگ هنگام هوک (shock، idea، think، panic، laugh، smug).
 ۸. "icon" اختیاری از: {ICON_NAMES}  (اگر مطمئن نیستی ننویس).
 
 layoutها و data (فقط فیلدهای لازم):
@@ -160,9 +163,17 @@ layoutها و data (فقط فیلدهای لازم):
 - timeline: {{"points":[{{"label":"روز ۱","sub":"سخته"}},{{"label":"ماه ۱","sub":"عادت"}}]}}
 - loop: {{"nodes":["نشانه","عمل","پاداش"],"icon":"repeat"}}
 - icon: {{"icon":"compass","label":"مسیر درست","sub":"آهسته ولی پیوسته"}}
+- ring: {{"value":17,"label":"رطوبت عسل","caption":"درصد آب"}}  (درصد ۰ تا ۱۰۰ که در متن آمده)
+- iceberg: {{"top":"آنچه می‌بینی","bottom":"آنچه پنهان است","items":["...","..."]}}  (دیده‌شده در برابر پنهان)
+- venn: {{"a":"...","b":"...","both":"وجه مشترک"}}  (دو مجموعه و اشتراکشان)
+- pyramid: {{"levels":["بالا (خاص‌ترین)","...","پایه"]}}  (۲ تا ۵ سطح)
+- chat: {{"messages":[{{"who":"other","text":"..."}},{{"who":"me","text":"..."}}]}}  (گفت‌وگوی کوتاه، ۲ تا ۵ پیام)
+- calendar: {{"total":28,"done":21,"miss":[9],"caption":"۲۱ روز پشت‌سرهم"}}  (زنجیره‌ی روزها؛ اعداد باید از متن باشند)
+- spectrum: {{"left":"تنبلی","right":"نظم","pos":75,"label":"تو اینجایی"}}  (طیف بین دو قطب؛ pos از ۰ تا ۱۰۰)
+- example: {{"label":"مثال","text":"ده دقیقه خواندن در روز، چند کتاب در سال","icon":"book"}}  (یک مثال ملموس کوتاه، حداکثر ۱۲ کلمه)
 
 قالب خروجی (فقط JSON، بدون توضیح و بدون ```):
-{{"hook":"...","hl":"...","tag":"آموزشی","lesson":"...","question":"...","scenes":[
+{{"hook":"...","hl":"...","teaser":"...","hook_pose":"shock","tag":"آموزشی","lesson":"...","question":"...","scenes":[
  {{"i":1,"layout":"compare","title":"...","pose":"present","keys":[{{"word":"...","icon":"brain"}}],"data":{{...}}}},
  ...
 ]}}
@@ -471,8 +482,11 @@ def direct(text, author_hook=""):
     if not groups:
         raise ValueError("no scenes")
     plan = None
+    toolkit = pick_toolkit(text)
+    print("Toolkit of this reel:", " ".join(toolkit))
+    prompt = DIRECTOR_PROMPT.replace("@@TOOLKIT@@", " ، ".join(toolkit))
     for temp in (0.35, 0.15):
-        plan = parse_json(llm(DIRECTOR_PROMPT, scene_prompt(groups, author_hook), temp, want_json=True))
+        plan = parse_json(llm(prompt, scene_prompt(groups, author_hook), temp, want_json=True))
         if plan and plan.get("scenes"):
             break
         print("Director returned nothing usable.")
@@ -484,7 +498,7 @@ def direct(text, author_hook=""):
         hook = clip(re.split(r"[.؟?!]", first)[0], 80)
         if len(groups[0]) > 1:
             groups[0] = groups[0][1:]
-    story, used = build_story(groups, plan, hook, hl, str((plan or {}).get("tag") or ""))
+    story, used = build_story(groups, plan, hook, hl, str((plan or {}).get("tag") or ""), allowed=toolkit)
     print(f"Director: {used}/{len(groups)} scenes use the AI plan.")
     return story, used, len(groups)
 
