@@ -111,7 +111,7 @@ EDITOR_PROMPT = f"""تو ویراستار و کارگردان صدا برای م
 
 فقط متن نهایی را خروجی بده. بدون توضیح، بدون Markdown، بدون عنوان."""
 
-ICON_NAMES = ("brain wallet coins banknote chart_bar chart_down growth rocket target trophy medal crown key lock shield "
+ICON_NAMES = ("handshake tools wrench hammer microscope dna telescope brain wallet coins banknote chart_bar chart_down growth rocket target trophy medal crown key lock shield "
               "bulb book grad_cap clock time hourglass calendar stopwatch people handshake chat megaphone phone laptop "
               "heart fire lightning mountain stairs road compass flag door puzzle scales gear tools home shop cart "
               "piggy bank card price_tag percent gold_bar diamond sprout tree sun moon sleep coffee dumbbell runner "
@@ -173,7 +173,7 @@ layoutها و data (فقط فیلدهای لازم):
 - example: {{"label":"مثال","text":"ده دقیقه خواندن در روز، چند کتاب در سال","icon":"book"}}  (یک مثال ملموس کوتاه، حداکثر ۱۲ کلمه)
 
 قالب خروجی (فقط JSON، بدون توضیح و بدون ```):
-{{"hook":"...","hl":"...","teaser":"...","hook_pose":"shock","tag":"آموزشی","lesson":"...","question":"...","scenes":[
+{{"hook":"...","hl":"...","teaser":"...","hook_pose":"shock","hook_icon":"brain","tag":"آموزشی","lesson":"...","question":"...","scenes":[
  {{"i":1,"layout":"compare","title":"...","pose":"present","keys":[{{"word":"...","icon":"brain"}}],"data":{{...}}}},
  ...
 ]}}
@@ -346,35 +346,51 @@ def give_up_if_needed(job):
 # AI connection: Gemini (JSON mode) first, Pollinations as backup
 # =========================================================
 
+LLM_ERR = {"msg": ""}          # last AI failure, shown to the owner when the smart director cannot be used
+
+
 def _gemini_text(system, user, temperature, want_json):
     if not GEMINI_KEY:
+        LLM_ERR["msg"] = "GEMINI_API_KEY تنظیم نشده"
         return None
-    gen = {"temperature": temperature}
-    if want_json:
-        gen["responseMimeType"] = "application/json"
-    payload = json.dumps({
-        "systemInstruction": {"parts": [{"text": system}]},
-        "contents": [{"role": "user", "parts": [{"text": user}]}],
-        "generationConfig": gen,
-    }).encode()
     models = [m for m in dict.fromkeys([GEMINI_TEXT_MODEL, "gemini-flash-latest", "gemini-2.5-flash", "gemini-2.0-flash"]) if m]
     for model in models:
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-        try:
-            req = urllib.request.Request(url, data=payload, headers={
-                "Content-Type": "application/json", "x-goog-api-key": GEMINI_KEY, "User-Agent": UA})
-            with urllib.request.urlopen(req, timeout=120) as response:
-                data = json.loads(response.read().decode("utf-8"))
-            parts = data["candidates"][0]["content"]["parts"]
-            text = "".join(p.get("text", "") for p in parts).strip()
-            if text:
-                return text
-        except urllib.error.HTTPError as exc:
-            print(f"Gemini text failed ({model}): HTTP {exc.code}", exc.read().decode("utf-8", "replace")[:200])
-            if exc.code == 429:
-                break
-        except Exception as exc:
-            print(f"Gemini text failed ({model}):", type(exc).__name__)
+        for thinking_off in (True, False):
+            gen = {"temperature": temperature, "maxOutputTokens": 16384}
+            if want_json:
+                gen["responseMimeType"] = "application/json"
+            if thinking_off:
+                gen["thinkingConfig"] = {"thinkingBudget": 0}
+            payload = json.dumps({
+                "systemInstruction": {"parts": [{"text": system}]},
+                "contents": [{"role": "user", "parts": [{"text": user}]}],
+                "generationConfig": gen,
+            }).encode()
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+            try:
+                req = urllib.request.Request(url, data=payload, headers={
+                    "Content-Type": "application/json", "x-goog-api-key": GEMINI_KEY, "User-Agent": UA})
+                with urllib.request.urlopen(req, timeout=150) as response:
+                    data = json.loads(response.read().decode("utf-8"))
+                cand = data["candidates"][0]
+                text = "".join(p.get("text", "") for p in cand["content"]["parts"]).strip()
+                if cand.get("finishReason") == "MAX_TOKENS":
+                    print(f"Gemini text cut off ({model}); will try to salvage the JSON.")
+                if text:
+                    return text
+                LLM_ERR["msg"] = f"پاسخ خالی از {model}"
+            except urllib.error.HTTPError as exc:
+                body = exc.read().decode("utf-8", "replace")
+                print(f"Gemini text failed ({model}): HTTP {exc.code}", body[:200])
+                LLM_ERR["msg"] = f"خطای {exc.code} از {model}" + (" (سهمیه‌ی متن تمام شده)" if exc.code == 429 else "")
+                if exc.code == 400 and thinking_off and "thinking" in body.lower():
+                    continue                         # this model has no thinkingConfig: retry without it
+                if exc.code == 429:
+                    return None
+            except Exception as exc:
+                print(f"Gemini text failed ({model}):", type(exc).__name__)
+                LLM_ERR["msg"] = f"{type(exc).__name__} در اتصال به {model}"
+            break
     return None
 
 
@@ -455,16 +471,40 @@ def edit_text(text):
 
 
 def parse_json(raw):
+    """JSON from the AI. If it is damaged or cut off, salvage every complete scene object that can still be read."""
     if not raw:
         return None
     raw = raw.replace("```json", "").replace("```", "").strip()
-    start, end = raw.find("{"), raw.rfind("}")
-    if start < 0 or end <= start:
+    start = raw.find("{")
+    if start < 0:
         return None
     try:
-        return json.loads(raw[start:end + 1])
+        return json.loads(raw[start:raw.rfind("}") + 1])
     except ValueError:
-        return None
+        pass
+    out = {}
+    for key in ("hook", "hl", "teaser", "hook_pose", "hook_icon", "tag", "lesson", "question"):
+        m = re.search(rf'"{key}"\s*:\s*"((?:[^"\\]|\\.)*)"', raw)
+        if m:
+            out[key] = m.group(1)
+    scenes, dec = [], json.JSONDecoder()
+    m = re.search(r'"scenes"\s*:\s*\[', raw)
+    pos = m.end() if m else -1
+    while pos > 0:
+        nxt = raw.find("{", pos)
+        if nxt < 0:
+            break
+        try:
+            obj, pos = dec.raw_decode(raw, nxt)
+        except ValueError:
+            break
+        if isinstance(obj, dict):
+            scenes.append(obj)
+    if scenes:
+        out["scenes"] = scenes
+        print(f"Salvaged {len(scenes)} scenes from a damaged AI answer.")
+        return out
+    return None
 
 
 def scene_prompt(groups, hook):
@@ -482,6 +522,7 @@ def direct(text, author_hook=""):
     if not groups:
         raise ValueError("no scenes")
     plan = None
+    LLM_ERR["msg"] = ""
     toolkit = pick_toolkit(text)
     print("Toolkit of this reel:", " ".join(toolkit))
     prompt = DIRECTOR_PROMPT.replace("@@TOOLKIT@@", " ، ".join(toolkit))
@@ -500,6 +541,8 @@ def direct(text, author_hook=""):
             groups[0] = groups[0][1:]
     story, used = build_story(groups, plan, hook, hl, str((plan or {}).get("tag") or ""), allowed=toolkit)
     print(f"Director: {used}/{len(groups)} scenes use the AI plan.")
+    if used == 0 and not LLM_ERR["msg"]:
+        LLM_ERR["msg"] = "پاسخ هوش مصنوعی قابل استفاده نبود"
     return story, used, len(groups)
 
 
@@ -598,7 +641,8 @@ def on_text(message, update_id):
         return 0
 
     if total and used < total:
-        say(f"ℹ️ طراحی هوشمند برای {total - used} صحنه از {total} صحنه در دسترس نبود؛ برای اون‌ها چیدمان ساده استفاده شد.")
+        why = f"\nعلت: {LLM_ERR['msg']}" if LLM_ERR["msg"] and used == 0 else ""
+        say(f"ℹ️ طراحی هوشمند برای {total - used} صحنه از {total} صحنه در دسترس نبود؛ برای اون‌ها چیدمان ساده استفاده شد.{why}")
 
     story["source"] = text
     save_job(update_id, story)
