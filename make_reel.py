@@ -8,7 +8,7 @@ recurring character (the wolf in the black suit) who stands on the ground line a
 Input  : a storyboard JSON (made by bot.py) -> see normalize_story() for the schema.
 Usage  : python make_reel.py job.json out/reel.mp4
 Output : reel.mp4 (1080x1920, 30 fps) in the given folder.
-Voice  : Gemini TTS (Algenib), one request per reel, cached; stops + notifies when the free quota ends.
+Voice  : Gemini TTS (Algenib/Charon), one request per reel, cached; stops + notifies when the free quota ends.
 Render : every scene is an HTML page with a deterministic seek(t) animation; Chromium (Playwright) screenshots
          the frames, ffmpeg adds voice + sound design.  Identical frames are rendered only once.
 
@@ -73,12 +73,12 @@ CRF_FINAL, PRESET_FINAL = 17, "veryfast"
 
 GEMINI_MODEL = "gemini-3.8-flash-tts"
 GEMINI_VOICE = os.environ.get("GEMINI_VOICE", "").strip() or "Charon"   # deep, warm storyteller. Alternatives: Enceladus (breathy, whispery), Algenib (gravelly), Gacrux (mature)
-GEMINI_STYLE = "Say in a warm, deep, mysterious storyteller voice, slowly and intimately, in Iranian Persian (Farsi)"
+GEMINI_STYLE = "با لحن گرم، عمیق، آرام و رازآلود یک راوی داستان، فقط متن زیر را به زبان فارسی روان و معیار بخوان"
 
 
 def _tts_prompt(style, text):
-    """Gemini TTS reads everything it is given: the style is ONE short instruction ending with a colon (the documented
-    'Say <style>: <text>' pattern), so only the transcript itself is spoken."""
+    """Gemini TTS reads everything it is given: keep the style instruction in Persian ending with a colon
+    so only the Persian transcript is spoken from the very first millisecond."""
     return f"{style.strip().rstrip(':.').strip()}:\n\n{text}"
 
 
@@ -149,7 +149,6 @@ def fix_persian(s):
 def clean_display(s):
     """Subtitle text: no dangling comma/colon/period at the end."""
     return re.sub(r"[\s،,؛;:.\-–—]+$", "", strip_marks(s)).strip()
-
 
 
 _GEMINI_API = "https://generativelanguage.googleapis.com/v1beta/models"
@@ -323,7 +322,7 @@ def _prune_cache():
 
 
 async def synth(text):
-    """WAV bytes for `text` (Gemini 3.8 Flash TTS, voice Algenib, friendly Persian), cached on disk."""
+    """WAV bytes for `text` (Gemini TTS, Persian), cached on disk."""
     global _TTS_RECOVERED
     text = (text or "").strip()
     if not text:
@@ -393,10 +392,6 @@ async def tts(text, out_wav):
 
 
 # ------------------------------------------------------------------ one request per reel
-# The whole narration is spoken in ONE request (1 request per reel instead of one per sentence), so the
-# voice, pace and emotion stay continuous. The audio is then cut back into the on-screen sentence chunks by
-# lining the cuts up with the real pauses in the audio (dynamic programming: cut on quiet moments, keep each
-# piece close to the length its text should take). Set TTS_MODE=sentence to go back to one request per sentence.
 _VOICE_PARTS = {}                 # (scene index, chunk index) -> WAV bytes of that chunk
 
 
@@ -425,8 +420,6 @@ def _envelope_db(s, rate, hop):
 
 
 def _align_cuts(env, hop, weights, strong):
-    """Cut times (N-1) that split the audio into N pieces: on quiet moments, with piece lengths that follow the
-    text weights. Returns None if no consistent solution exists (caller falls back to proportional cuts)."""
     N = len(weights)
     if N <= 1:
         return []
@@ -443,9 +436,9 @@ def _align_cuts(env, hop, weights, strong):
         w = r[max(i - 2, 0):i + 3]
         sm.append(sum(w) / len(w))
 
-    cands = {}                                         # frame -> silence length (s)
+    cands = {}
     i = 0
-    while i < n:                                       # real pauses
+    while i < n:
         if r[i] < -28:
             j = i
             while j < n and r[j] < -28:
@@ -455,15 +448,15 @@ def _align_cuts(env, hop, weights, strong):
             i = j
         else:
             i += 1
-    for i in range(3, n - 3):                          # quiet dips inside speech
+    for i in range(3, n - 3):
         if i not in cands and t0 < i * hop < t1 and sm[i] <= sm[i - 1] and sm[i] < sm[i + 1]:
             cands[i] = 0.0
     step = max(int(0.25 / hop), 1)
-    for i in range(int(t0 / hop) + step, int(t1 / hop), step):   # grid, so a cut always exists
+    for i in range(int(t0 / hop) + step, int(t1 / hop), step):
         cands.setdefault(i, 0.0)
     frames = sorted(cands)
     times = [f * hop for f in frames]
-    pen = [min(max((sm[f] + 35.0) / 35.0, 0.0), 1.0) for f in frames]      # 0 = quiet, 1 = loud
+    pen = [min(max((sm[f] + 35.0) / 35.0, 0.0), 1.0) for f in frames]
     sil = [cands[f] for f in frames]
     K = len(frames)
 
@@ -481,7 +474,7 @@ def _align_cuts(env, hop, weights, strong):
     INF = float("inf")
     prev_t, prev_c, prev_k = [t0], [0.0], [-1]
     back = []
-    for i in range(1, N):                              # choose cut i (end of piece i-1)
+    for i in range(1, N):
         lo_d, hi_d = 0.15, 3.5 * exp[i - 1] + 1.0
         cur_t, cur_c, cur_k, bk = [], [], [], {}
         for k in range(K):
@@ -521,8 +514,6 @@ def _align_cuts(env, hop, weights, strong):
 
 
 def _align_hier(env, hop, base, kinds):
-    """Two stages: (1) cut the audio into sentences on the long, reliable pauses; (2) inside every sentence, place
-    the remaining cuts using that sentence's own speaking speed. Returns (cut times, silence lengths) or None."""
     N = len(base)
     if N <= 1:
         return [], []
@@ -551,7 +542,7 @@ def _align_hier(env, hop, base, kinds):
         w = [base[i] + 5.0 * kinds[i] for i in range(x, y - 1)] + [base[y - 1]]
         sub = env[int(bounds[gi] / hop):int(bounds[gi + 1] / hop)]
         res = _align_cuts(sub, hop, w, kinds[x:y - 1]) if len(sub) > 20 else None
-        if res is None:                                # proportional inside this sentence
+        if res is None:
             dur, acc, tw = bounds[gi + 1] - bounds[gi], 0.0, float(sum(w))
             sc, ss = [], []
             for v in w[:-1]:
@@ -580,15 +571,13 @@ def _split_wav(s, rate, cut_times):
 
 
 def split_narration(wav, texts, kinds):
-    """texts: spoken text per chunk; kinds: 0 = continues, 0.5 = clause end, 1 = sentence/scene end (for the
-    chunk before the cut). Returns one WAV (bytes) per chunk."""
     s, rate = _wav_samples(wav)
     if len(texts) == 1:
         return [wav]
     base = [float(max(len(re.sub(r"[\W_]+", "", t)), 1)) for t in texts]
     hop = 0.01
     res = _align_hier(_envelope_db(s, rate, hop), hop, base, kinds)
-    if res is None:                                    # proportional fallback
+    if res is None:
         total = len(s) / float(rate)
         weights = [base[i] + 5.0 * kinds[i] for i in range(len(base))]
         acc, cuts, sils = 0.0, [], []
@@ -602,8 +591,6 @@ def split_narration(wav, texts, kinds):
     print(f"[TTS] narration {len(s) / float(rate):.1f}s split into {len(texts)} chunks "
           f"({on_pause}/{len(sils)} cuts on real pauses).", flush=True)
     return _split_wav(s, rate, cuts)
-
-
 
 
 # ------------------------------------------------------------------ audio helpers
@@ -627,7 +614,6 @@ TRIM = ("silenceremove=start_periods=1:start_threshold=-50dB:start_silence=0.03,
 
 
 def to_wav(src, dst, pad):
-    """Trim TTS leading/trailing silence, then add our own punctuation-aware pause."""
     run(["ffmpeg", "-y", "-i", str(src), "-ar", "44100", "-ac", "2",
          "-af", f"{TRIM},apad=pad_dur={pad:.3f}", str(dst)])
 
@@ -643,8 +629,7 @@ def concat_wavs(paths, dst, d):
     run(["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", str(lst), "-c", "copy", str(dst)])
 
 
-# --- speech preparation: numbers and Latin terms are converted for the voice only ---------------
-SPEECH_LEXICON = {      # Latin / symbol -> how the voice should say it (extend freely)
+SPEECH_LEXICON = {
     "AI": "ای آی", "ChatGPT": "چت جی پی تی", "GPT": "جی پی تی", "Instagram": "اینستاگرام",
     "YouTube": "یوتیوب", "Telegram": "تلگرام", "WhatsApp": "واتس اپ", "Google": "گوگل",
     "SEO": "اس ای او", "CEO": "سی ای او", "KPI": "کی پی آی", "OK": "اوکی", "ok": "اوکی",
@@ -659,7 +644,6 @@ _SCALE = [(10 ** 12, "تریلیون"), (10 ** 9, "میلیارد"), (10 ** 6, "
 
 
 def num_to_words_fa(n):
-    """Integer -> Persian words ('۹۰' -> 'نود', '۱۴۰۳' -> 'هزار و چهارصد و سه')."""
     if n == 0:
         return _ONES[0]
     parts = []
@@ -677,7 +661,6 @@ def num_to_words_fa(n):
 
 
 def speakable(text):
-    """What the voice should read: digits/percent -> words, Latin terms -> Persian."""
     t = (text or "").translate(str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789"))
     for key in sorted(SPEECH_LEXICON, key=len, reverse=True):
         t = re.sub(rf"(?<![A-Za-z]){re.escape(key)}(?![A-Za-z])", SPEECH_LEXICON[key], t)
@@ -694,7 +677,6 @@ def speakable(text):
 
 
 def tts_safe_text(text):
-    """Remove pictographs/emoji and ZWNJ before TTS (TTS may reject emoji)."""
     kept = [c for c in (text or "") if unicodedata.category(c)[0] in {"L", "N", "M", "P", "Z"}]
     return re.sub(r"\s+", " ", "".join(kept)).strip()
 
@@ -726,13 +708,13 @@ async def build_scene_audio(idx, chunks, d, min_total=0.0, final_pause=SCENE_PAU
             part = _VOICE_PARTS.get((idx, j))
             if part is not None:
                 raw_audio.write_bytes(part)
-                if pause == PAUSE_CONT:        # cut inside a sentence: re-join seamlessly, add no gap
+                if pause == PAUSE_CONT:
                     pause = 0.0
             else:
                 await tts(spoken, raw_audio)
             to_wav(raw_audio, wav, pause)
         else:
-            silence_wav(wav, pause + 0.6)   # emoji-only chunk: shown, not spoken
+            silence_wav(wav, pause + 0.6)
         dur = duration(wav)
         timing.append((ch, t, t + dur))
         wavs.append(wav)
@@ -747,9 +729,7 @@ async def build_scene_audio(idx, chunks, d, min_total=0.0, final_pause=SCENE_PAU
     return scene_wav, timing, duration(scene_wav)
 
 
-
-
-# ------------------------------------------------------------------ sound design (no assets needed)
+# ------------------------------------------------------------------ sound design
 SR = 44100
 
 
@@ -791,11 +771,36 @@ def _ding(vol=0.5):
             for i in range(n)]
 
 
+def _paper(rnd, dur=0.30, vol=0.30):
+    n = int(dur * SR)
+    out, lp, hp = [0.0] * n, 0.0, 0.0
+    a = 1 - math.exp(-2 * math.pi * 2400 / SR)
+    for i in range(n):
+        x = i / n
+        lp += a * (rnd.uniform(-1, 1) - lp)
+        hp += 0.02 * (lp - hp)
+        out[i] = (lp - hp) * (math.sin(math.pi * x) ** 1.5) * vol * 2.6 * (1 - 0.5 * x)
+    for i in range(min(int(0.006 * SR), n)):
+        out[i] += rnd.uniform(-1, 1) * 0.25
+    return out
+
+
+def _stamp(rnd, vol=0.8):
+    n = int(0.55 * SR)
+    out, lp = [0.0] * n, 0.0
+    for i in range(n):
+        t = i / SR
+        lp += 0.12 * (rnd.uniform(-1, 1) - lp)
+        out[i] = (math.sin(2 * math.pi * 88 * t) * math.exp(-t * 16) * 1.0
+                  + math.sin(2 * math.pi * 190 * t) * math.exp(-t * 28) * 0.45
+                  + lp * math.exp(-t * 55) * 0.9) * vol
+    return out
+
+
 def make_sfx(events, total, path):
-    """events: [(time_s, 'impact'|'whoosh'|'pop'|'ding')]  (never placed on top of speech) -> stereo wav, same length as the reel."""
     rnd = random.Random(7)
     buf = [0.0] * int((total + 1.5) * SR)
-    for ev in events:                      # (time, kind) or (time, kind, gain)
+    for ev in events:
         t, kind = ev[0], ev[1]
         gain = ev[2] if len(ev) > 2 else 1.0
         snd = [v * gain for v in {"impact": lambda: _impact(rnd), "whoosh": lambda: _whoosh(rnd),
@@ -819,7 +824,6 @@ def make_sfx(events, total, path):
 
 
 def make_bed(total, path):
-    """Warm A-major drone pad (soft sines + slow tremolo) used when ./music has no tracks."""
     d = total + 1.0
     freqs = (110.0, 164.81, 220.5, 277.18, 329.63, 441.0)
     cmd = ["ffmpeg", "-y"]
@@ -831,21 +835,14 @@ def make_bed(total, path):
     run(cmd + ["-filter_complex", fc, "-map", "[o]", "-ac", "2", str(path)])
 
 
-
-
 # ------------------------------------------------------------------ icons
-# 230 detailed icons: 120x120 grid. classes: f=soft fill, d=light detail, s=solid.
 from reel_icons import ICONS, KEYWORDS, RELATED
-
-
 
 SUFFIXES = {"ها", "های", "هایی", "ی", "یی", "ش", "ت", "م", "مان", "تان", "شان", "ان", "ات", "ین",
             "ه", "هایش", "هایت", "هایم", "هایمان", "هایتان", "هایشان", "ای", "تر", "ترین", "را",
             "مان", "اش", "ام", "هات", "هام", "هاش", "هامون", "هاتون", "هاشون", "مون", "تون", "شون",
             "یم", "ید", "ست", "ئی"}
 
-
-# neutral, positive icons for sentences that match no keyword
 FILLER = ("spark", "compass", "stairs", "key", "bulb", "flag", "target", "anchor", "sprout", "star",
           "rocket", "medal", "shield", "mountain", "diamond", "crown", "lightning", "fire", "trophy", "infinity")
 
@@ -865,7 +862,7 @@ def _score(text, terms_by_icon):
                 if f" {term} " in joined:
                     s += 2.5
                 continue
-            bonus = 0.6 / _FREQ.get(term, 1)       # rarer (more specific) keywords weigh more
+            bonus = 0.6 / _FREQ.get(term, 1)
             for tk in toks:
                 if tk == term:
                     s += 1.5 + bonus
@@ -886,27 +883,23 @@ for _terms in _NORM_KW.values():
 
 
 def rank_icons(text, context=""):
-    """Return [(kind, score)] best first, from sentence (x1) and its scene context (x0.3)."""
     scores = dict(_score(text, _NORM_KW))
     if context:
         for k, v in _score(context, _NORM_KW).items():
             scores[k] = scores.get(k, 0) + 0.3 * v
-    for kind in list(scores):                       # an animal named in the text is the subject of the picture
+    for kind in list(scores):
         if kind in ANIMAL_KINDS:
             scores[kind] *= 1.5
-    for kind, sc in list(scores.items()):          # semantic neighbours as fall-backs
+    for kind, sc in list(scores.items()):
         for i, alt in enumerate(RELATED.get(kind, ())):
             scores[alt] = max(scores.get(alt, 0), sc * (0.7 - 0.05 * i))
     return sorted(scores.items(), key=lambda kv: (-kv[1], kv[0]))
 
 
-# animal icons only appear when the text is about animals (never as random filler)
 ANIMAL_KINDS = frozenset(["ant", "bat", "bear", "bee", "bird", "butterfly", "camel", "cat", "caterpillar", "chick", "chicken", "cow", "crab", "crocodile", "crow", "deer", "dog", "dolphin", "donkey", "dove", "dragon", "dragonfly", "duck", "eagle", "elephant", "fish", "flamingo", "fly", "fox", "frog", "giraffe", "goat", "gorilla", "grasshopper", "hedgehog", "hippo", "hoopoe", "horse", "jellyfish", "kangaroo", "koala", "ladybug", "leopard", "lion", "lizard", "monkey", "mouse", "nightingale", "octopus", "ostrich", "owl", "panda", "parrot", "peacock", "penguin", "phoenix", "pig", "rabbit", "raccoon", "rhino", "scorpion", "seagull", "seal", "shark", "sheep", "snail", "snake", "spider", "squirrel", "starfish", "stork", "swan", "tiger", "turtle", "unicorn", "whale", "wolf"])
 
 
 def assign_unique_icon_kinds(items, reserved=(), recent=None):
-    """One icon per item. Never repeats inside a video (until all icons are used);
-    prefers icons not used in the last videos (`recent` = {kind: count})."""
     recent = recent or {}
     used, result = set(reserved), []
     for item in items:
@@ -914,7 +907,7 @@ def assign_unique_icon_kinds(items, reserved=(), recent=None):
         ranked = [(k, s - 0.45 * recent.get(k, 0)) for k, s in rank_icons(text, context)]
         ranked.sort(key=lambda kv: -kv[1])
         pick = next((k for k, _ in ranked if k not in used), None)
-        if pick is None:                           # no meaning-based candidate left: stable filler
+        if pick is None:
             if len(used) >= len(ICONS):
                 used.clear()
             pool = ([k for k in FILLER if k in ICONS and k not in used]
@@ -928,9 +921,7 @@ def assign_unique_icon_kinds(items, reserved=(), recent=None):
     return result
 
 
-
-
-# ------------------------------------------------------------------ stage runtime (CSS + JS, deterministic seek)
+# ------------------------------------------------------------------ stage runtime
 STAGE_CSS = """
 :root{--ink:#f5efe2;--gold:#d9b25a;--gold2:#f3d98b;--red:#d9482f;--bg:#0d0b08}
 html,body{margin:0;width:__W__px;height:__H__px;overflow:hidden;background:var(--bg)}
@@ -1027,9 +1018,9 @@ const poses=[...wolfEl.querySelectorAll('img')];
 const subs=[...document.querySelectorAll('.sub')];
 const zone=document.querySelector('.zone');
 const DUR=__DUR__, EXIT=DUR-__EXIT__, CAM=__CAM__;
-const WOLF=__WOLF__;   // {x0,x1,pop0,glide,hops:[t..]}
+const WOLF=__WOLF__;
 const GLIDE=WOLF.glide||.38;
-const BRAND=__BRAND__;  // times of the brand moments
+const BRAND=__BRAND__;
 const brandEl=document.querySelector('.brand'),brandT=[...document.querySelectorAll('.brand .bt')];
 const SHAKES=__SHAKES__;
 const SHAPES='.ico path,.ico circle,.ico rect,.ico line,.ico polyline,.ico ellipse,.ico polygon';
@@ -1093,15 +1084,12 @@ function seek(t){
     e.style.visibility=op>0.002?'visible':'hidden';e.style.opacity=op.toFixed(3);e.style.transform=tf;
     sig+=op.toFixed(3)+tf+'|'+(e.dataset.cnt?e.textContent:'');
   }
-  // brand moment: the brand line swells, shines and the wolf hops (the viewer's eye is drawn to the brand)
   let bs=1,bp=-1;BRAND.forEach(b=>{const q=(t-b)/1.5;if(q>0&&q<1){bs+=.34*Math.sin(Math.PI*Math.min(q*1.25,1));bp=q;}});
   brandEl.style.transform='scale('+bs.toFixed(4)+')';
   brandT.forEach(s=>{s.style.backgroundPosition=(bp>=0?(120-bp*190).toFixed(1):'120')+'% 0, 0 0';});sig+=bs.toFixed(3)+bp.toFixed(2);
-  // camera push on the diagram area
   const zs=1+CAM*t/DUR;let jx=0,jy=0;
   SHAKES.forEach(ts=>{const sq=(t-ts)/.38;if(sq>0&&sq<1){jx+=Math.sin(sq*46)*10*(1-sq);jy+=Math.cos(sq*38)*7*(1-sq);}});
   zone.style.transform='translate('+jx.toFixed(2)+'px,'+jy.toFixed(2)+'px) scale('+zs.toFixed(5)+')';sig+=zs.toFixed(4)+jx.toFixed(1);
-  // wolf: glide to its spot, breathe (12 fps), pop on every new pose
   const gp=E(CL(t/GLIDE)),x=WOLF.x0+(WOLF.x1-WOLF.x0)*gp,q=Math.floor(t*12)/12;
   const bob=Math.sin(q*2*Math.PI/2.4),sway=Math.sin(q*2*Math.PI/3.3);
   let hop=0;(WOLF.hops||[]).forEach(h=>{const q=(t-h)/.62;if(q>0&&q<1)hop+=Math.sin(Math.PI*q)*(q<.5?96:70)*(1-q*.3);});
@@ -1122,38 +1110,7 @@ fitAll();
 seek(0);
 """
 
-
-# ------------------------------------------------------------------ two extra sound effects of the "case file" identity
-def _paper(rnd, dur=0.30, vol=0.30):
-    """A paper / file slide: soft, dark, band-limited noise with a tiny click at the start."""
-    n = int(dur * SR)
-    out, lp, hp = [0.0] * n, 0.0, 0.0
-    a = 1 - math.exp(-2 * math.pi * 2400 / SR)
-    for i in range(n):
-        x = i / n
-        lp += a * (rnd.uniform(-1, 1) - lp)
-        hp += 0.02 * (lp - hp)
-        out[i] = (lp - hp) * (math.sin(math.pi * x) ** 1.5) * vol * 2.6 * (1 - 0.5 * x)
-    for i in range(min(int(0.006 * SR), n)):
-        out[i] += rnd.uniform(-1, 1) * 0.25
-    return out
-
-
-def _stamp(rnd, vol=0.8):
-    """A rubber stamp hitting a desk: short, dry thud + a little paper noise."""
-    n = int(0.55 * SR)
-    out, lp = [0.0] * n, 0.0
-    for i in range(n):
-        t = i / SR
-        lp += 0.12 * (rnd.uniform(-1, 1) - lp)
-        out[i] = (math.sin(2 * math.pi * 88 * t) * math.exp(-t * 16) * 1.0
-                  + math.sin(2 * math.pi * 190 * t) * math.exp(-t * 28) * 0.45
-                  + lp * math.exp(-t * 55) * 0.9) * vol
-    return out
-
-
 # ------------------------------------------------------------------ wolf poses
-# 16 stickers (assets/wolf/wolf_01..16.png, in the order of the sheet) -> pose names the director can use.
 POSE_ORDER = ["wave", "thumbs", "present", "think", "celebrate", "watch", "panic", "secret",
               "laugh", "idea", "smug", "shock", "coffee", "tip", "skeptic", "love"]
 POSE_ALIAS = {"hello": "wave", "greet": "wave", "ok": "thumbs", "approve": "thumbs", "point": "present",
@@ -1173,7 +1130,6 @@ LAYOUT_WOLF_X = {"hook": 540, "outro": 540, "compare": 540, "checklist": 200, "b
 
 
 def find_wolf_files():
-    """{pose name: Path}. Tolerant lookup: assets/wolf, wolf, mascot, assets ... any wolf_*.png (numbered)."""
     here = Path(__file__).resolve().parent
     found = {}
     for folder in (here / "assets" / "wolf", here / "wolf", here / "mascot", here / "assets", here / "poses", here):
@@ -1222,7 +1178,7 @@ def wicon(kind, size=120):
     return f"<svg class='ico' width='{size}' height='{size}' viewBox='0 0 120 120'>{body}</svg>"
 
 
-STYLE = {"v": 0, "lv": 0}          # per-scene look (set by scene_page): frame / tab / badge / chip variant
+STYLE = {"v": 0, "lv": 0}
 
 
 def fbox(w, h, extra=""):
@@ -1231,7 +1187,6 @@ def fbox(w, h, extra=""):
 
 
 def badge(kind, size=220, sq=False):
-    """Icon badge. The shape changes from scene to scene: circle, rounded square, hexagon, double ring."""
     v = 1 if sq else STYLE["v"] % 4
     ic = wicon(kind, int(size * 0.56))
     if v == 2:
@@ -1259,8 +1214,6 @@ _TO_EN = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩٬٫", "01234567
 
 
 def value_html(text, css="val", fit=True):
-    """Numbers count up from 0 (data-cnt on the wrapper), everything else is static text.
-    The number (with its sign) is an LTR island, so "+762,458" keeps the plus on the left of the digits."""
     text = fix_persian(strip_marks(str(text or "")))
     m = _NUM_RE.match(text)
     cls = f"{css} fit" if fit else css
@@ -1301,12 +1254,9 @@ def bez(p0, p1, p2, p3, t):
 
 
 class Stage:
-    """Collects the animated elements of one scene. Times are seconds from the scene start.
-    zone items live in a scaled wrapper (diagrams); fixed items (title, keyword chips, crowd) are not scaled."""
-
     def __init__(self, beats, dur, narr=None):
         self.beats, self.dur = beats or [0.0], dur
-        self.narr = narr or []            # [(normalized sentence, start s, speech end s)]
+        self.narr = narr or []
         self.zone, self.fixed, self.sfx, self.shakes = [], [], [], []
 
     @property
@@ -1314,14 +1264,12 @@ class Stage:
         return self.zone
 
     def t(self, beat, delay=0.0):
-        if isinstance(beat, float):       # a float is an absolute scene time (see tb / word_t)
+        if isinstance(beat, float):
             return round(max(beat, 0.0) + delay, 3)
         b = self.beats[min(max(int(beat), 0), len(self.beats) - 1)]
         return round(b + delay, 3)
 
     def word_t(self, label):
-        """Time (s) at which the narrator says `label`: its position in the sentence is mapped onto the voiced parts of
-        the real audio (pauses at commas are skipped), or None if the label is not in the narration."""
         toks = sorted({w for w in re.split(r"\s+", norm(str(label or ""))) if len(re.sub(r"[^\w]", "", w)) >= 3},
                       key=len, reverse=True)
         for tok in toks:
@@ -1346,7 +1294,6 @@ class Stage:
         return None
 
     def tb(self, label, i, n):
-        """Appearance time of item i of n: the moment its own word is spoken, else its sentence."""
         tw = self.word_t(label)
         return float(tw) if tw is not None else beat_of(i, n, len(self.beats))
 
@@ -1364,7 +1311,6 @@ class Stage:
         return t0
 
     def ripple(self, x, y, beat, delay=0.0, size=190, fixed=True):
-        """An expanding ring behind a stamped element (a soft 'impact' for key concepts)."""
         return self.add(f"<div class='ring' style='width:{size}px;height:{size}px'></div>", x, y, beat, delay, "ripple", 0.7,
                         sfx=None, fixed=fixed)
 
@@ -1377,7 +1323,6 @@ class Stage:
         return t0
 
     def title(self, text, no=None):
-        """The scene label: a paper 'file tab' with the page number; its look changes from scene to scene."""
         if text:
             tilt = (-1.4, 1.1, -0.8, 1.3)[int(re.sub(r"\D", "", str(no or "0").translate(_TO_EN)) or 0) % 4]
             num = ""
@@ -1386,15 +1331,12 @@ class Stage:
                      540, TITLE_Y, 0, 0.04, "flip", 0.55, fixed=True)
 
     def stamp(self, x, y, t, text=None):
-        """The red 'REVEALED' rubber stamp: slams down, shakes the camera, hits with a thud."""
         self.add(f"<div class='stamp'>{esc(text or STAMP_TEXT)}</div>", x, y, float(t), 0.0, "stamp", 0.34, sfx=None, fixed=True)
         self.sfx.append((float(t), "stamp"))
         self.shakes.append(round(float(t), 3))
 
 
 def words_el(S, text, hl_words, x, y, style, max_chars, base=0.1, fixed=False, dark=False, cut=False, start=None):
-    """A text block whose words fly in one by one, exactly when the narrator says them (key words get a highlighter wipe;
-    cut=True draws a red strike-through over every word instead)."""
     lines = wrap_words(fix_persian(strip_marks(text)), max_chars)[:5] or [""]
     hl = {norm(w) for w in (hl_words or []) if w}
     toks = [w for l in lines for w in l.split()]
@@ -1424,8 +1366,6 @@ def words_el(S, text, hl_words, x, y, style, max_chars, base=0.1, fixed=False, d
 
 
 def add_keys(S, keys, wx):
-    """Keyword chips: the important words of the narration pop up as picture + word, exactly when they are spoken.
-    They live in the free band beside the wolf; each chip is replaced by the next one. The chip style rotates."""
     keys = [k for k in (keys or []) if k.get("word")][:3]
     if not keys:
         return
@@ -1447,16 +1387,16 @@ def add_keys(S, keys, wx):
         end = ranked[rank + 1] if rank + 1 < len(ranked) else None
         style = (STYLE["v"] + rank) % 4
         word = esc(k["word"])
-        if style == 0:                      # round badge + label below
+        if style == 0:
             inner = (f"<div style='display:flex;flex-direction:column;align-items:center;gap:18px'>"
                      f"{badge(k['icon'], 190)}<div class='pill ol sm fit' data-maxw='360'>{word}</div></div>")
-        elif style == 1:                    # tilted paper sticker with the icon
+        elif style == 1:
             inner = (f"<div class='pill fit' data-maxw='400' style='gap:16px;transform:rotate(-4deg);font-size:44px'>"
                      f"{wicon(k['icon'], 70)}<span>{word}</span></div>")
-        elif style == 2:                    # big bare icon with a gold underline word
+        elif style == 2:
             inner = (f"<div style='display:flex;flex-direction:column;align-items:center;gap:14px'>{wicon(k['icon'], 190)}"
                      f"<div class='eyebrow fit' data-maxw='360' style='border-bottom:3px solid #d9b25a;padding:0 14px 4px'>{word}</div></div>")
-        else:                               # rounded square + gold bar label
+        else:
             inner = (f"<div style='display:flex;flex-direction:column;align-items:center;gap:0'>"
                      f"<div class='badge sq' style='width:176px;height:176px'>{wicon(k['icon'], 100)}</div>"
                      f"<div class='pill t2 sm fit' data-maxw='360' style='margin-top:-14px'>{word}</div></div>")
@@ -1471,17 +1411,13 @@ def path_el(d, dt=0.0, dd=0.8, cls="st", fill=False):
 
 
 def beat_of(i, n_items, n_beats):
-    """Item i of n appears on this beat (spread evenly when there are fewer sentences than items)."""
     if n_beats >= n_items:
         return i
     return min(int(i * n_beats / max(n_items, 1)), n_beats - 1)
 
 
 # ------------------------------------------------------------------ layouts
-# Every layout: L_xxx(S, d, ctx) draws into the Stage and returns nothing. d = scene data (already normalized).
 def L_hook(S, d, ctx):
-    """Opening: a topic emblem (high-quality icon in a rotating seal), a surprise line that differs in every reel, then the
-    hook word by word. The hook has three looks (plain / taped note / framed with a giant ghost glyph) chosen per video."""
     ic = d.get("icon") or "spark"
     S.ripple(540, 330, 0, 0.15, 250)
     S.add("<svg width='300' height='300' viewBox='0 0 300 300'><circle cx='150' cy='150' r='138' fill='none' stroke='#d9b25a' stroke-width='3' "
@@ -1500,7 +1436,7 @@ def L_hook(S, d, ctx):
     fs = 112 if max(len(l) for l in lines) <= 12 else 100
     hv = d.get("_hv", 0) % 3
     cy = 850
-    if hv == 1:                                              # headline on a taped paper note (dark ink)
+    if hv == 1:
         h = 150 + 120 * len(lines)
         S.add(f"<div class='note' style='position:relative;width:900px;height:{h}px;transform:rotate(-1.6deg)'><div style='position:absolute;"
               f"left:50%;top:-24px;width:200px;height:46px;margin-left:-100px;background:rgba(217,178,90,.7);transform:rotate(2deg)'></div></div>",
@@ -1508,7 +1444,7 @@ def L_hook(S, d, ctx):
         words_el(S, clean, [hl], 540, cy, f"font-weight:900;font-size:{fs - 8}px;line-height:1.42;text-align:center;color:#16120b",
                  15, base=0.6, fixed=True, dark=True)
     else:
-        if hv == 2:                                          # framed, with a giant ghost glyph behind
+        if hv == 2:
             glyph = "!" if "!" in clean else "؟"
             S.add(f"<div class='ghostw' style='font-size:760px;line-height:1'>{glyph}</div>", 540, cy, 0, 0.1, "ghost", 1.2,
                   sfx=None, fixed=True, extra="data-o='0.10'")
@@ -1519,11 +1455,7 @@ def L_hook(S, d, ctx):
           1.3 if len(S.beats) == 1 else 0.2, "flip", 0.5, fixed=True)
 
 
-
-
 def L_outro(S, d, ctx):
-    """Closing page of the file. First a clean beat with ONLY the red stamp (nothing else on screen), then the lesson of
-    the day, a question for the comments and the calls to action."""
     t_lesson = max(S.beats[0] - 0.55, 1.2)
     S.add(f"<div class='stamp' style='font-size:128px;padding:10px 60px 4px'>{esc(STAMP_TEXT)}</div>", 540, 820, 0.35, 0.0, "stamp", 0.36,
           sfx=None, fixed=True, end=t_lesson - 0.05)
@@ -1553,8 +1485,6 @@ def L_outro(S, d, ctx):
 
 
 def L_compare(S, d, ctx):
-    """Two or three things side by side. Four different designs (dotted lines to the wolf / split screen / stacked cards /
-    transformation arrow) are rotated so the comparisons of different reels never look alike."""
     S.title(d["title"], d.get("_no"))
     items = d["items"][:3]
     n = len(items)
@@ -1568,7 +1498,7 @@ def L_compare(S, d, ctx):
             vh, counts = value_html(it["value"], "val")
             S.add(vh, x, y, b, dly, "rise", 0.55, sfx="pop", extra="data-cnt='1.0'" if counts else "")
 
-    if v == 0:                                           # row of badges, dotted lines down to the wolf
+    if v == 0:
         xs = {1: [540], 2: [320, 760], 3: [190, 540, 890]}[n]
         for i, it in enumerate(items):
             b, x = ts[i], xs[i]
@@ -1577,7 +1507,7 @@ def L_compare(S, d, ctx):
             S.add(badge(it["icon"], 230), x, 840, b, 0.14, "stamp", 0.55, ink=True, fl=True)
             val(it, x, 1040, b)
         S.svg("".join(f"<path class='dot' d='M540 1215 L{x} 972'/>" for x in xs), 0, 0.5, "fade", 0.8)
-    elif v == 1:                                         # split screen with a divider and a 'versus' medallion
+    elif v == 1:
         xs = [790, 290]
         S.svg(path_el("M540 500 V1150", 0, 0.9), 0, 0.1, "draw", 1.0)
         for i, it in enumerate(items[:2]):
@@ -1585,9 +1515,9 @@ def L_compare(S, d, ctx):
             S.add(pill(it["label"], "sm"), x, 590, b, 0.0, "flip", 0.45)
             S.add(badge(it["icon"], 250), x, 810, b, 0.14, "stamp", 0.55, ink=True, fl=True)
             val(it, x, 1020, b)
-        S.add("<div class='badge' style='width:96px;height:96px;background:#0d0b08;font-weight:900;font-size:34px;color:#f3d98b'>VS</div>",
+        S.add("<div class='badge' style='width:110px;height:110px;background:#0d0b08;font-weight:900;font-size:32px;color:#f3d98b'>یا</div>",
               540, 820, float(S.t(ts[1])), 0.0, "stamp", 0.4)
-    elif v == 2:                                         # stacked horizontal cards
+    elif v == 2:
         h = 190 if n == 3 else 230
         top = 620 if n == 3 else 660
         for i, it in enumerate(items):
@@ -1599,7 +1529,7 @@ def L_compare(S, d, ctx):
                     f"<div style='display:flex;align-items:center;gap:26px'>{wicon(it['icon'], 96)}"
                     f"<div class='txt' style='font-size:48px;font-weight:800'>{esc(it['label'])}</div></div>{vh}</div>")
             S.add(card, 540, y, ts[i], 0.0, "slide", 0.5, extra=("data-dx='260' " + ("data-cnt='1.0'" if counts else "")), ink=True)
-    else:                                                # transformation: A -> B
+    else:
         xs = [800, 280]
         for i, it in enumerate(items[:2]):
             b, x = ts[i], xs[i]
@@ -1610,7 +1540,6 @@ def L_compare(S, d, ctx):
 
 
 def L_checklist(S, d, ctx):
-    """Right / wrong lists. Four designs: boxed rows / two columns (right vs wrong) / paper notes / strike-through lines."""
     S.title(d["title"], d.get("_no"))
     rows = d["rows"][:5]
     n = len(rows)
@@ -1635,7 +1564,7 @@ def L_checklist(S, d, ctx):
             inner = (f"<div class='badge' style='width:70px;height:70px;border-width:3.5px'>"
                      f"{mark_svg(mk, 38) if mk in ('check', 'cross') else ''}</div>")
             S.add(inner, 250, y, b, 0.3, "pop", 0.4, sfx="ding" if mk == "check" else "pop")
-    elif v == 1:                                         # two columns: right vs wrong
+    elif v == 1:
         if d.get("heading"):
             S.add(f"<div class='eyebrow' style='font-size:44px'>{esc(d['heading'])}</div>", 540, 520, 0, 0.2, "fade", 0.5, sfx=None)
         for rs, x, mk, head in ((good, 790, "check", "درست"), (bad, 290, "cross", "غلط")):
@@ -1647,7 +1576,7 @@ def L_checklist(S, d, ctx):
             for k, r in enumerate(rs):
                 S.add(f"<div class='txt' style='width:410px;font-size:40px;white-space:normal'>{esc(r['text'])}</div>", x, 700 + k * 96,
                       ts[rows.index(r)], 0.0, "rise", 0.4, sfx="ding" if mk == "check" else "pop")
-    elif v == 2:                                         # paper notes with a mark in the corner
+    elif v == 2:
         step = 150 if n <= 4 else 132
         for i, r in enumerate(rows):
             mk = r.get("mark", "check")
@@ -1657,7 +1586,7 @@ def L_checklist(S, d, ctx):
             note = (f"<div class='note' style='width:780px;padding:20px 36px 16px;font-weight:800;font-size:44px;display:flex;align-items:center;"
                     f"justify-content:space-between;transform:rotate({tilt}deg)'><span>{esc(r['text'])}</span>{mark}</div>")
             S.add(note, 540 + (-30 if i % 2 else 30), 600 + i * step, ts[i], 0.0, "drop", 0.5, sfx="ding" if mk == "check" else "pop")
-    else:                                                # strike-through list: gold highlight = right, red strike = wrong
+    else:
         if d.get("heading"):
             S.add(f"<div class='eyebrow' style='font-size:44px'>{esc(d['heading'])}</div>", 540, 520, 0, 0.2, "fade", 0.5, sfx=None)
         for i, r in enumerate(rows):
@@ -1704,7 +1633,6 @@ def L_graph(S, d, ctx):
     dd = t_end - t_start
     dpath = "M{:.0f} {:.0f} C{:.0f} {:.0f} {:.0f} {:.0f} {:.0f} {:.0f}".format(*ctrl[0], *ctrl[1], *ctrl[2], *ctrl[3])
     S.svg(path_el(dpath, 0.0, dd, "st"), 0, 0.6, "draw", dd + 0.1)
-    # the marker rides the pen tip: same ease-out curve as the stroke
     keys = []
     for i in range(41):
         u = i / 40
@@ -1871,7 +1799,6 @@ def L_icon(S, d, ctx):
 
 
 def L_example(S, d, ctx):
-    """A concrete example on a taped paper note (dark ink), with a small icon badge on its corner."""
     S.title(d["title"], d.get("_no"))
     clean = fix_persian(strip_marks(d["text"]))
     lines = wrap_words(clean, 22)[:4]
@@ -1894,7 +1821,6 @@ def _arc(cx, cy, r, f):
 
 
 def L_ring(S, d, ctx):
-    """A percentage as a progress ring that fills while the number counts up."""
     S.title(d["title"], d.get("_no"))
     cx, cy, R = 540, 800, 190
     S.svg(f"<circle cx='{cx}' cy='{cy}' r='{R}' fill='none' stroke='rgba(217,178,90,.18)' stroke-width='30'/>", 0, 0.1, "fade", 0.5)
@@ -1910,7 +1836,6 @@ def L_ring(S, d, ctx):
 
 
 def L_iceberg(S, d, ctx):
-    """The visible tip versus the hidden mass under the water line."""
     S.title(d["title"], d.get("_no"))
     wl = 700
     wave = "M60 700 " + " ".join("q20 -14 40 0 t40 0" for _ in range(12))
@@ -1929,7 +1854,6 @@ def L_iceberg(S, d, ctx):
 
 
 def L_venn(S, d, ctx):
-    """Two overlapping circles: what each has, and what they share in the middle."""
     S.title(d["title"], d.get("_no"))
     r, cy = 195, 820
     ta, tb_, tc = S.tb(d["a"], 0, 3), S.tb(d["b"], 1, 3), S.tb(d["both"], 2, 3)
@@ -1942,7 +1866,6 @@ def L_venn(S, d, ctx):
 
 
 def L_pyramid(S, d, ctx):
-    """Levels stacked into a pyramid (top = most special)."""
     S.title(d["title"], d.get("_no"))
     lv = d["levels"][:5]
     n = len(lv)
@@ -1960,7 +1883,6 @@ def L_pyramid(S, d, ctx):
 
 
 def L_chat(S, d, ctx):
-    """A short chat: bubbles on two sides, each preceded by a typing indicator."""
     S.title(d["title"], d.get("_no"))
     msgs = d["messages"][:5]
     y = 560
@@ -1981,7 +1903,6 @@ def L_chat(S, d, ctx):
 
 
 def L_calendar(S, d, ctx):
-    """A month grid that fills with gold day by day: the 'streak' of consistency (red X = a missed day)."""
     S.title(d["title"], d.get("_no"))
     total = min(d["total"], 35)
     done = min(d["done"], total)
@@ -2012,7 +1933,6 @@ def L_calendar(S, d, ctx):
 
 
 def L_spectrum(S, d, ctx):
-    """A spectrum between two poles; a gold pin slides to where the truth (or you) sits."""
     S.title(d["title"], d.get("_no"))
     y, xl, xr = 860, 160, 920
     S.svg(path_el(f"M{xl} {y} H{xr}", 0, 0.9) + "".join(f"<path class='st' d='M{xl + (xr - xl) * q / 4:.0f} {y - 18} V{y + 18}'/>" for q in range(5)),
@@ -2039,8 +1959,7 @@ LAYOUTS = {"hook": L_hook, "outro": L_outro, "compare": L_compare, "checklist": 
            "timeline": L_timeline, "loop": L_loop, "icon": L_icon, "example": L_example, "ring": L_ring, "iceberg": L_iceberg, "venn": L_venn,
            "pyramid": L_pyramid, "chat": L_chat, "calendar": L_calendar, "spectrum": L_spectrum}
 
-
-# ------------------------------------------------------------------ storyboard: validation + local fallback director
+# ------------------------------------------------------------------ storyboard
 CURVES = ("up", "flat", "down", "wave")
 MARKS_OK = ("check", "cross", "none")
 STOP_START = {"و", "اما", "ولی", "پس", "که", "این", "آن", "یک", "برای", "چون", "اگر", "هر", "همه", "ما", "تو", "من",
@@ -2074,11 +1993,10 @@ def sentences(text):
 
 
 def _norm_scene(sc):
-    """One raw scene dict (from the AI director or from heuristic_story) -> validated scene or None."""
     if not isinstance(sc, dict):
         return None
     data = dict(sc.get("data") or {})
-    for k, v in sc.items():                              # tolerate fields written beside "data"
+    for k, v in sc.items():
         if k not in ("data", "say", "layout", "title", "pose") and k not in data:
             data[k] = v
     say = sc.get("say") or sc.get("narration") or sc.get("text") or []
@@ -2164,7 +2082,7 @@ def _norm_scene(sc):
         nodes = [_s(x if isinstance(x, str) else (x or {}).get("text", ""), 16) for x in (data.get("nodes") or [])]
         nodes = [x for x in nodes if x]
         if len(nodes) >= 2:
-            d.update(nodes=nodes[:4], icon=_icon(data.get("icon")))
+            d["nodes"] = nodes[:4], icon=_icon(data.get("icon"))
         else:
             layout = "icon"
     elif layout == "ring":
@@ -2238,11 +2156,6 @@ def _norm_scene(sc):
 
 
 def normalize_story(raw):
-    """Raw storyboard dict -> {'hook','tag','scenes':[hook, ..., outro]} with every scene validated.
-    Schema (what bot.py asks the AI for):
-      {"hook": "...", "tag": "...", "scenes": [{"layout": "...", "title": "...", "say": ["sentence", ...],
-        "pose": "...", "data": {...layout fields...}}]}
-    """
     raw = raw if isinstance(raw, dict) else {}
     hook = _s(raw.get("hook"), 110)
     scenes = [s for s in (_norm_scene(x) for x in raw.get("scenes") or []) if s]
@@ -2259,7 +2172,6 @@ def normalize_story(raw):
 
 
 def story_text(story):
-    """All narration of a storyboard as plain text (used for caption, word counts)."""
     return "\n".join(" ".join(s["say"]) for s in story["scenes"][1:-1])
 
 
@@ -2271,7 +2183,6 @@ _FA_WORD = re.compile(r"[\u0600-\u06FF\u200c]{3,}")
 
 
 def auto_keys(say, limit=3):
-    """Key words of the narration (one per sentence): the word whose meaning matches an icon best."""
     out, seen = [], set()
     for sent in say:
         best = None
@@ -2291,7 +2202,6 @@ def auto_keys(say, limit=3):
 
 
 def _title_of(text):
-    """2-3 word title: the strongest key words of the text, else its first content words."""
     pick = [t for t in _FA_WORD.findall(strip_marks(text)) if norm(t) not in KEY_STOP]
     words, seen = [], set()
     for k in auto_keys([text], 1) + [{"word": t} for t in pick]:
@@ -2306,8 +2216,6 @@ _UNITS = "درصد|٪|%|تومان|دلار|یورو|میلیون|میلیارد
 
 
 def heuristic_scene(sents, idx=0, prev=None, allowed=None):
-    """Local director for ONE scene (used when the AI plan for that scene is missing or invalid). It looks at the text for
-    cues (percent, number + unit, question, lists, contrast, order words) and picks a fitting tool that the reel may use."""
     allowed = set(allowed or LAYOUTS)
     plain = fix_persian(strip_marks(" ".join(sents)))
     title = _title_of(plain)
@@ -2339,7 +2247,6 @@ def heuristic_scene(sents, idx=0, prev=None, allowed=None):
     cands.append(("quote", {"text": clip(" ".join(fix_persian(strip_marks(short)).split()[:9]), 60)}))
     cands.append(("icon", {"label": keys[0]["word"] if keys else title}))
     ok = [(ly, dt) for ly, dt in cands if ly in allowed and ly != prev]
-    # rotate the generic choices so a run of plain scenes does not repeat the same tool
     specific = [c for c in ok if c[0] not in ("example", "quote", "icon")]
     generic = [c for c in ok if c[0] in ("example", "quote", "icon")]
     layout, data = (specific[0] if specific else (generic[idx % len(generic)] if generic else ("icon", {"label": title})))
@@ -2347,7 +2254,6 @@ def heuristic_scene(sents, idx=0, prev=None, allowed=None):
 
 
 def split_scenes(text, max_sent=3, max_words=38):
-    """Author's text -> list of scenes, each a list of sentences. The text itself is never changed."""
     groups = []
     for para in [p for p in re.split(r"\n\s*\n|\n", text.strip()) if p.strip() and not p.strip().startswith("#")]:
         cur = []
@@ -2358,7 +2264,7 @@ def split_scenes(text, max_sent=3, max_words=38):
             cur.append(s)
         if cur:
             if groups and sum(len(x.split()) for x in cur) < 7 and sum(len(x.split()) for x in groups[-1]) + sum(len(x.split()) for x in cur) <= max_words:
-                groups[-1] += cur            # a very short paragraph rides along with the previous scene
+                groups[-1] += cur
             else:
                 groups.append(cur)
     return groups
@@ -2368,7 +2274,7 @@ def _digits_of(s):
     return set(re.findall(r"\d+", str(s).translate(str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789"))))
 
 
-TOOLKITS = (   # every reel is given one of these sets of scene tools, so reels differ from the first to the last scene
+TOOLKITS = (
     ("bigstat", "example", "timeline", "loop", "chat", "pyramid", "quote", "icon"),
     ("ring", "iceberg", "steps", "crowd", "spectrum", "quote", "icon", "example"),
     ("calendar", "venn", "bars", "example", "bigstat", "checklist", "icon", "quote"),
@@ -2376,7 +2282,7 @@ TOOLKITS = (   # every reel is given one of these sets of scene tools, so reels 
     ("iceberg", "pyramid", "calendar", "crowd", "steps", "icon", "bigstat", "venn"),
     ("venn", "loop", "ring", "chat", "checklist", "graph", "quote", "icon"),
 )
-LAYOUT_CAP = {"graph": 1, "compare": 1, "checklist": 1, "bars": 1}     # at most this many scenes per reel (others: 2)
+LAYOUT_CAP = {"graph": 1, "compare": 1, "checklist": 1, "bars": 1}
 
 
 def pick_toolkit(seed_text):
@@ -2384,9 +2290,6 @@ def pick_toolkit(seed_text):
 
 
 def build_story(groups, plan=None, hook="", hl="", tag="", allowed=None):
-    """groups (made by split_scenes) + the AI's visual plan -> storyboard. The narration always comes from `groups`,
-    so no word can be lost; a scene whose AI plan is missing or invalid gets the local director instead.
-    Returns (story, number of scenes that use the AI plan)."""
     plan = plan if isinstance(plan, dict) else {}
     planned = {}
     for k, sc in enumerate(plan.get("scenes") or []):
@@ -2403,13 +2306,13 @@ def build_story(groups, plan=None, hook="", hl="", tag="", allowed=None):
         if sc:
             cand = {"layout": sc.get("layout"), "title": sc.get("title"), "say": g, "pose": sc.get("pose"),
                     "poses": sc.get("poses"), "keys": sc.get("keys"), "data": sc.get("data") or {}}
-            check = {k: v for k, v in cand["data"].items() if k != "bars"} if isinstance(cand["data"], dict) else {}
+            check = {k_: v for k_, v in cand["data"].items() if k_ != "bars"} if isinstance(cand["data"], dict) else {}
             check["bar_texts"] = [b.get("text", "") for b in (cand["data"].get("bars") or []) if isinstance(b, dict)] \
                 if isinstance(cand["data"], dict) else []
             ok_digits = _digits_of(json.dumps([cand["title"], check], ensure_ascii=False)) <= ok_nums
             n_ = _norm_scene(cand) if ok_digits else None
             ly = n_["layout"] if n_ else None
-            cap = LAYOUT_CAP.get(ly, 2) if ly in allowed else 1          # the toolkit is a strong hint: outsiders only once
+            cap = LAYOUT_CAP.get(ly, 2) if ly in allowed else 1
             if (n_ and ly == str(cand["layout"]).strip().lower() and not (ly == prev and ly != "icon")
                     and count.get(ly, 0) < cap):
                 raw, used_ai = cand, used_ai + 1
@@ -2423,7 +2326,7 @@ def build_story(groups, plan=None, hook="", hl="", tag="", allowed=None):
         count[prev] = count.get(prev, 0) + 1
         scenes.append(raw)
     lesson = _s((plan or {}).get("lesson"), 90)
-    if not lesson and groups:                       # no AI lesson: the closing sentence of the text becomes the lesson
+    if not lesson and groups:
         last = fix_persian(strip_marks(groups[-1][-1])).strip(" .!؟?")
         clauses = [c.strip() for c in re.split(r"[،,؛]", last) if c.strip()]
         pick = clauses[-1] if clauses and len(clauses[-1].split()) >= 4 else last
@@ -2434,17 +2337,16 @@ def build_story(groups, plan=None, hook="", hl="", tag="", allowed=None):
 
 
 def heuristic_story(text, hook=""):
-    """Offline director for a whole text (all scenes local)."""
     groups = split_scenes(text)
     if not hook and groups:
         first = groups[0][0]
         hook = clip(re.split(r"[.؟?!]", first)[0], 80)
-        if len(groups[0]) > 1:                  # the hook is spoken on its own: do not repeat it in scene 1
+        if len(groups[0]) > 1:
             groups[0] = groups[0][1:]
     return build_story(groups, None, hook)[0]
 
 
-# ------------------------------------------------------------------ icons: meaning-based, unique inside a video
+# ------------------------------------------------------------------ icons history
 def _history_path():
     base = os.environ.get("REEL_HISTORY_DIR")
     return Path(base) / "wolf_icon_history.json" if base else None
@@ -2464,7 +2366,6 @@ def _load_recent():
 
 
 def assign_icons(story):
-    """Fill every missing icon by the meaning of its own text (never repeated inside one video)."""
     runs, recent = _load_recent()
     slots, reserved = [], set()
     for sc in story["scenes"]:
@@ -2493,9 +2394,8 @@ def assign_icons(story):
             pass
 
 
-# ------------------------------------------------------------------ voice for the whole reel (ONE request)
+# ------------------------------------------------------------------ voice for the whole reel
 async def prepare_voice(per_scene):
-    """per_scene: list (scene index) of sentence lists. Fills _VOICE_PARTS[(scene, sentence)]."""
     _VOICE_PARTS.clear()
     items = []
     for idx, chunks in enumerate(per_scene):
@@ -2537,7 +2437,6 @@ def _png_size(path):
 
 
 def voiced_profile(path):
-    """Voiced intervals (seconds from the start of the file) of a narration chunk: lets text appear on the real word timing."""
     try:
         s, rate = _wav_samples(Path(path).read_bytes())
         env = _envelope_db(s, rate, 0.01)
@@ -2558,7 +2457,7 @@ def voiced_profile(path):
             i += 1
     merged = []
     for a, b_ in runs:
-        if merged and a - merged[-1][1] < 9:             # gaps shorter than 90 ms are not pauses
+        if merged and a - merged[-1][1] < 9:
             merged[-1][1] = b_
         else:
             merged.append([a, b_])
@@ -2566,7 +2465,6 @@ def voiced_profile(path):
 
 
 def add_fill(S, sc, meta, dur):
-    """Keeps the screen alive: a huge ghost icon + two ghost words behind the diagram, and a page-progress strip on top."""
     ly = sc["layout"]
     if ly in ("hook", "outro"):
         return
@@ -2574,7 +2472,6 @@ def add_fill(S, sc, meta, dur):
     big = wicon(icon, 760).replace("<svg class='ico'", "<svg class='ico' style='stroke-width:1.5'", 1)
     S.zone.insert(0, f"<div class='el' data-t='0' data-d='1.4' data-a='ghost' data-o='0.085' style='left:540px;top:860px'>"
                      f"<div class='c'>{big}</div></div>")
-    text = norm(" ".join(sc["say"]))
     seen, words = set(), []
     for w in sorted(_FA_WORD.findall(strip_marks(" ".join(sc["say"]))), key=len, reverse=True):
         if norm(w) not in KEY_STOP and norm(w) not in seen and 4 <= len(w) <= 11:
@@ -2587,7 +2484,7 @@ def add_fill(S, sc, meta, dur):
                          f"data-rot='{(-5, 4)[k % 2]}' style='left:{(280, 800)[k % 2]}px;top:{(560, 1120)[k % 2]}px'>"
                          f"<div class='c ghostw fit' data-maxw='700'>{html.escape(w)}</div></div>")
     idx, total = meta.get("idx"), meta.get("total")
-    if idx and total:                                   # progress strip: one segment per content scene (right to left)
+    if idx and total:
         w = (780 - (total - 1) * 10) / total
         base, cur = [], ""
         for k in range(1, total + 1):
@@ -2606,7 +2503,6 @@ def add_fill(S, sc, meta, dur):
 
 
 def brand_moments(i, n, dur):
-    """When the brand line swells and the wolf hops: mid-scene in roughly every third content scene, and in the closing page."""
     if i == n - 1:
         return [round(max(dur - 2.2, 2.4), 2)]
     if 1 <= i < n - 1 and i % 3 == 2:
@@ -2615,7 +2511,6 @@ def brand_moments(i, n, dur):
 
 
 def auto_poses(sc, n_beats):
-    """Wolf reacts to the sentence he hears: question -> think, exclamation / number -> shock, closing line -> thumbs."""
     out = []
     for k, s in enumerate(sc["say"][1:n_beats], start=1):
         s = strip_marks(s)
@@ -2633,7 +2528,6 @@ def auto_poses(sc, n_beats):
 
 
 def scene_page(i, sc, beats, dur, prev, wolf_files, pose_dims, font_head, font_css, sub_texts, narr, meta=None):
-    """HTML of one scene + its sound events. prev = (last pose, last wolf x) of the previous scene or None."""
     meta = meta or {}
     STYLE["v"], STYLE["lv"] = meta.get("v", 0), meta.get("lv", 0)
     S = Stage(beats, dur, narr)
@@ -2657,12 +2551,12 @@ def scene_page(i, sc, beats, dur, prev, wolf_files, pose_dims, font_head, font_c
                     next(iter(wolf_files)))
         end = seq[n_ + 1][1] if n_ + 1 < len(seq) else dur + 5
         pw, ph = pose_dims[pose]
-        hpx = WOLF_H * (ph / med if abs(ph / med - 1) <= 0.12 else 1.0)   # outliers (other resolution) get the standard size
+        hpx = WOLF_H * (ph / med if abs(ph / med - 1) <= 0.12 else 1.0)
         imgs.append(f"<img src='wolf/{pose}.png' data-t='{t0}' data-e='{end}' data-flip='{flip}' "
                     f"style='height:{round(hpx)}px;width:{round(hpx * pw / ph)}px'>")
     x0 = prev[1] if prev else wx
     if prev is None:
-        x0 = -260                                              # the very first scene: the wolf runs in from the left edge
+        x0 = -260
     pop0 = (prev is None) or (prev[0] != sc["pose"])
     moments = meta.get("brand") or []
     subs = ""
@@ -2670,6 +2564,7 @@ def scene_page(i, sc, beats, dur, prev, wolf_files, pose_dims, font_head, font_c
         for (txt, a, b) in sub_texts:
             subs += f"<div class='sub' data-t='{a:.3f}' data-e='{b:.3f}' style='visibility:hidden'>{esc(clean_display(txt))}</div>"
     gw, gh = int(WOLF_H * 1.7), int(WOLF_H * 1.35)
+    hv_mod = meta.get("hv", 0) % 3
     css = (STAGE_CSS.replace("__W__", str(W)).replace("__H__", str(H)).replace("__FONT__", FONT)
            .replace("__RENDER__", FONT_RENDERING).replace("__G__", str(GROUND)).replace("__SUBY__", str(GROUND + 150))
            .replace("__GW__", str(gw)).replace("__GH__", str(gh)).replace("__GHW__", str(gw // 2))
@@ -2680,13 +2575,15 @@ def scene_page(i, sc, beats, dur, prev, wolf_files, pose_dims, font_head, font_c
           .replace("__BRAND__", json.dumps(moments)).replace("__G__", str(GROUND))
           .replace("__SHAKES__", json.dumps(S.shakes)))
     page = (f"<!doctype html><html lang='fa' dir='rtl'><head><meta charset='utf-8'>{font_head}<style>{font_css}{css}</style></head>"
-            f"<body><div class='bgglow'></div><div class='grain'></div><div class='ground'></div><div class='edge e{meta.get("hv", 0) % 3}'></div><div class='brand'><span class='bt'>{html.escape(BRAND_FA)}</span><span class='sep'>|</span><span class='bt en'>{html.escape(BRAND_EN)}</span></div><div class='zone'>{''.join(S.zone)}</div>{''.join(S.fixed)}"
+            f"<body><div class='bgglow'></div><div class='grain'></div><div class='ground'></div><div class='edge e{hv_mod}'></div>"
+            f"<div class='brand'><span class='bt'>{html.escape(BRAND_FA)}</span><span class='sep'>|</span><span class='bt en'>{html.escape(BRAND_EN)}</span></div>"
+            f"<div class='zone'>{''.join(S.zone)}</div>{''.join(S.fixed)}"
             f"<div id='wolf'><div class='glow'></div><div class='m'>{''.join(imgs)}</div></div>{subs}"
             f"<script>{js}</script></body></html>")
     return page, S.sfx, (seq[-1][0], wx)
 
 
-# ------------------------------------------------------------------ frames (Chromium) -> only unique frames are rendered
+# ------------------------------------------------------------------ frames
 async def render_frames(pages, counts, frames_dir, workers=RENDER_WORKERS):
     from playwright.async_api import async_playwright
     frames_dir.mkdir(parents=True, exist_ok=True)
@@ -2780,7 +2677,6 @@ def assemble(frames_dir, voice_wav, sfx_wav, bed, bed_is_music, total, out):
 
 # ------------------------------------------------------------------ build
 def font_setup(d):
-    """Offline fonts if ./fonts exists (Vazirmatn / Estedad files), else Google Fonts."""
     src = Path(__file__).resolve().parent / "fonts"
     files = [p for p in sorted(src.glob("*")) if p.suffix.lower() in {".ttf", ".otf", ".woff", ".woff2"}] if src.is_dir() else []
     if not files:
@@ -2817,7 +2713,6 @@ async def build(story, d, dst):
     seen_layout = {}
     content_idx = {k: m for m, k in enumerate(range(1, n - 1), start=1)}
 
-    # 1) voice: one request, cut back into sentences; every scene's length comes from its narration
     await prepare_voice([s["say"] for s in scenes])
     audio = []
     for i, sc in enumerate(scenes):
@@ -2829,7 +2724,6 @@ async def build(story, d, dst):
     starts = [sum(durs[:i]) for i in range(n)]
     total = sum(durs)
 
-    # 2) pages: every sentence of a scene is a beat (elements appear when it starts)
     pages, counts, events, prev = [], [], [(0.05, "impact", 0.7)], None
     cum = 0.0
     for i, sc in enumerate(scenes):
@@ -2866,11 +2760,9 @@ async def build(story, d, dst):
                 last = t
             events.append((starts[i] + t, kind, {"pop": 0.8, "stamp": 1.0}.get(kind, 0.9)))
 
-    # 3) frames
     frames = d / "frames"
     await render_frames(pages, counts, frames)
 
-    # 4) sound + mux
     voice = d / "voice.wav"
     concat_wavs([a[0] for a in audio], voice, d)
     sfx_wav = bed = None
