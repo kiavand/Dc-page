@@ -73,7 +73,7 @@ CRF_FINAL, PRESET_FINAL = 17, "veryfast"
 
 GEMINI_MODEL = "gemini-3.8-flash-tts"
 GEMINI_VOICE = os.environ.get("GEMINI_VOICE", "").strip() or "Charon"   # deep, warm storyteller. Alternatives: Enceladus (breathy, whispery), Algenib (gravelly), Gacrux (mature)
-GEMINI_STYLE = "با لحن گرم، عمیق، آرام و رازآلود یک راوی داستان، فقط متن زیر را به زبان فارسی روان و معیار بخوان"
+GEMINI_STYLE =
 
 
 def _tts_prompt(style, text):
