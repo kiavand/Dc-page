@@ -222,10 +222,19 @@ def curl_send(method, field, path, extra=()):
            "-F", f"{field}=@{path}", *extra, f"{API}/{method}"]
     try:
         result = subprocess.run(cmd, capture_output=True, text=True, timeout=420)
-        return bool(json.loads(result.stdout).get("ok"))
-    except Exception as exc:
-        print("Telegram upload failed:", type(exc).__name__)
-        return False
+        answer = json.loads(result.stdout)
+        if answer.get("ok"):
+            return True
+        why = f"{answer.get('error_code')}: {answer.get('description')}"
+    except Exception as exc:          # never print exc itself: the command contains the bot token
+        why = type(exc).__name__
+        if "result" in locals():
+            why += f" | curl exit {result.returncode}: {result.stderr[:200]}"
+    why = why.replace(TOKEN, "***") if TOKEN else why
+    size = Path(path).stat().st_size / 1024 / 1024
+    print("Telegram upload failed:", why)
+    say(f"علت خطای ارسال: {why}\nحجم فایل: {size:.1f} MB")
+    return False
 
 
 def set_output(key, value):
