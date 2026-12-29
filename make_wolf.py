@@ -11,9 +11,7 @@ except ImportError:
     from PIL import Image, ImageDraw, ImageFont
 import make_reel as R
 
-os.environ.setdefault("GEMINI_TTS_STYLE",
-    "مثل یک قصه‌گوی مرد باتجربه، گرم، صمیمی و پرهیجان بخوان؛ با مکث‌های طبیعی، "
-    "و لحن را با معنا عوض کن: شادی، تعجب، غم و تأکید")
+os.environ.setdefault("GEMINI_TTS_STYLE")
 
 HERE = Path(__file__).resolve().parent
 FPS, W, H, BW, BH = R.FPS, 1080, 1920, 756, 1344
