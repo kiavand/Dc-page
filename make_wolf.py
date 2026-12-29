@@ -18,6 +18,7 @@ os.environ.setdefault("GEMINI_TTS_STYLE",
 HERE = Path(__file__).resolve().parent
 FPS, W, H, BW, BH = R.FPS, 1080, 1920, 756, 1344
 GOLD, CREAM = (243, 205, 110), (250, 244, 232)
+R.CRF_FINAL = 23          # smaller file, so Telegram accepts it (limit 50 MB)
 
 # ---------------- rig (coordinates belong to wolf_desk.jpg, 756x1344)
 BASE = cv2.resize(cv2.imread(str(HERE / "wolf_desk.jpg")), (BW, BH)).astype(np.float32)
