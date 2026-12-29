@@ -11,7 +11,9 @@ except ImportError:
     from PIL import Image, ImageDraw, ImageFont
 import make_reel as R
 
-os.environ.setdefault("GEMINI_TTS_STYLE")
+os.environ.setdefault("GEMINI_TTS_STYLE",
+    "مثل یک قصه‌گوی مرد باتجربه، گرم، صمیمی و پرهیجان بخوان؛ با مکث‌های طبیعی، "
+    "و لحن را با معنا عوض کن: شادی، تعجب، غم و تأکید")
 
 HERE = Path(__file__).resolve().parent
 FPS, W, H, BW, BH = R.FPS, 1080, 1920, 756, 1344
@@ -24,12 +26,16 @@ R.CRF_FINAL = 23          # smaller file, so Telegram accepts it (limit 50 MB)
 SCENES = {
     "wolf_desk": dict(eyes=[(325,475,21,16),(437,473,27,17)], brows=[(322,436),(437,431)],
                       lip_x=[322,331,348,374,394,414,435,448], lip_y=[584,586,584,587,585,572,550,536]),
-    "wolf_city": dict(eyes=[(325,477,21,15),(436,476,27,16)], brows=[(321,440),(435,435)],
-                      lip_x=[322,331,347,370,389,405,423,436], lip_y=[584,586,583,587,586,578,566,556]),
+    "wolf_city": dict(eyes=[(324,476,21,15),(436,476,28,15)], brows=[(321,440),(435,435)],
+                      lip_x=[322,330,346,364,380,396,412,436], lip_y=[587,588,584,586,587,583,574,556]),
+    "wolf_interview": dict(eyes=[(347,396,21,15),(458,394,29,16)], brows=[(345,355),(457,351)],
+                           lip_x=[340,348,364,384,400,416,432,452], lip_y=[503,504,501,503,504,501,494,485],
+                           face=(405,440), smile_y=484, jaw=(24,66),
+                           cams=[(1.0,378,672),(1.25,398,560),(1.55,402,470)]),
 }
 # only this window (around the face) is ever changed, so the outline, hands and room stay perfectly still
-X0, X1, Y0, Y1 = 236, 540, 360, 710
-YY, XX = np.mgrid[Y0:Y1, X0:X1].astype(np.float32)
+DEFAULTS = dict(face=(390,510), smile_y=548, jaw=(27,82), close=0, teeth=1,
+                cams=[(1.02,378,672),(1.2,385,640),(1.45,390,540)])
 
 def find_locations():
     found = {}
@@ -57,7 +63,11 @@ def pick_location():
     return locs[name]
 
 def load_location(path, cfg):
-    global BASE, LIDS, LIP, MW, EYES, BROWS, FACE, MOUTH
+    global BASE, LIDS, LIP, MW, EYES, BROWS, FACE, MOUTH, CFG, X0, X1, Y0, Y1, XX, YY
+    CFG = {**DEFAULTS, **cfg}
+    fx, fy = CFG["face"]
+    X0, X1, Y0, Y1 = fx - 154, fx + 150, fy - 150, fy + 200
+    YY, XX = np.mgrid[Y0:Y1, X0:X1].astype(np.float32)
     img = cv2.imread(str(path))
     small = img.shape[1] < BW
     img = cv2.resize(img, (BW, BH), interpolation=cv2.INTER_LANCZOS4)
@@ -77,7 +87,7 @@ def load_location(path, cfg):
     LIDS = lids[Y0:Y1, X0:X1]
     BASE = img.astype(np.float32)
     f = np.zeros(XX.shape, np.float32)
-    cv2.ellipse(f, (390 - X0, 510 - Y0), (92, 96), 0, 0, 360, 1.0, -1)
+    cv2.ellipse(f, (fx - X0, fy - Y0), (92, 96), 0, 0, 360, 1.0, -1)
     FACE = cv2.GaussianBlur(f, (0, 0), 16)
 
 def remap(img, mx, my):
@@ -90,20 +100,21 @@ def rig(s):
         g = np.exp(-(((XX - bx) / 40) ** 2 + ((YY - by) / 19) ** 2))
         inner = np.clip((XX - bx) / 40 * (1 if i == 0 else -1), -1, 1)
         my += g * (s["brow"] * 9 + s["worry"] * 8 * inner)
-    g = np.exp(-(((XX - MOUTH[1] + 8) / 28) ** 2 + ((YY - 548) / 28) ** 2))
+    g = np.exp(-(((XX - MOUTH[1] + 8) / 28) ** 2 + ((YY - CFG["smile_y"]) / 28) ** 2))
     my += g * s["smile"] * 6
     # a very small head move that fades out long before the outline
     a = math.radians(s["rot"])
-    my += FACE * (-(XX - 390) * math.sin(a) - s["nod"])
-    mx += FACE * ((YY - 560) * math.sin(a))
+    my += FACE * (-(XX - CFG["face"][0]) * math.sin(a) - s["nod"])
+    mx += FACE * ((YY - CFG["face"][1] - 50) * math.sin(a))
     img = remap(BASE, mx, my)
     face = img
     op = s["mouth"]
-    if op > .02:
+    if op > .02 or CFG["close"]:
         width = 1 - .25 * s["round"]
         mw = np.clip(MW * width + MW ** 3 * (1 - width), 0, 1)
-        d = op * 30 * mw
-        fade = np.clip((LIP + 82 - YY) / 55, 0, 1)
+        d = (op * 30 - CFG["close"] * max(0, 1 - op * 3)) * mw    # negative = close the mouth
+        full, end = CFG["jaw"]
+        fade = np.clip((LIP + end - YY) / (end - full), 0, 1)
         jaw = remap(face, XX - X0, np.where(YY > LIP, YY - d * fade, YY) - Y0)
         inside = np.clip(YY - LIP + .5, 0, 1) * np.clip(LIP + d - YY + .5, 0, 1) * np.clip(d / 2.5, 0, 1)
         depth = np.clip((YY - LIP) / np.maximum(d, 1), 0, 1)
@@ -111,7 +122,7 @@ def rig(s):
         tongue = np.clip(1 - (((XX - MOUTH[2]) / 28) ** 2 + ((depth - 1.05) / .55) ** 2), 0, 1)[..., None]
         col = col * (1 - tongue) + np.array([105, 95, 180], np.float32) * tongue
         teeth = (np.clip((5 - (YY - LIP)) / 2, 0, 1) * np.clip(1 - np.abs(XX - MOUTH[2]) / 32, 0, 1)
-                 * np.clip((op - .25) * 4, 0, 1))[..., None]
+                 * np.clip((op - .25) * 4, 0, 1) * CFG["teeth"])[..., None]
         col = col * (1 - teeth) + np.array([200, 216, 226], np.float32) * teeth
         inside = cv2.GaussianBlur(inside.astype(np.float32), (0, 0), .8)[..., None]
         img = jaw * (1 - inside) + col * inside
@@ -417,7 +428,7 @@ async def build(story, d, dst):
         shot = 0 if si == 0 and L["j"] == 0 else (2 if L["emo"] in ("shock", "sad", "laugh") else (0, 1, 0, 2)[L["j"] % 4])
         if shot != shot_prev:
             events.append((max(t - .1, 0), "whoosh", .45)); shot_prev = shot
-        z, cx, cy = ((1.02, 378, 672), (1.2, 385, 640), (1.45, 390, 540))[shot]
+        z, cx, cy = CFG["cams"][shot]
         z += .045 * min(local / max(L["b"] - L["a"], 1), 1)
         punch = max([pulse(t, a - .08) for a in punches] + [0])      # zoom in and out on key words
         z *= 1 + .085 * punch
@@ -457,7 +468,7 @@ async def build(story, d, dst):
             age = t - sc["_a"]
             if lesson and age > .2:
                 card = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-                draw_words(ImageDraw.Draw(card), R.fix_persian(lesson).split(), -1, 440, 52, pill=True)
+                draw_words(ImageDraw.Draw(card), R.fix_persian(lesson).split(), -1, 368, 50, pill=True)
                 im.alpha_composite(card)
             for k, (kind, label) in enumerate((("follow", "فالو کن"), ("bookmark", "ذخیره کن"), ("send", "بفرست"))):
                 a_ = age - .5 - k * .35
