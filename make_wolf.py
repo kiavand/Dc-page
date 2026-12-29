@@ -15,107 +15,106 @@ os.environ.setdefault("GEMINI_TTS_STYLE")
 
 HERE = Path(__file__).resolve().parent
 FPS, W, H, BW, BH = R.FPS, 1080, 1920, 756, 1344
+ZWJ = "\u200c"
 GOLD, CREAM = (243, 205, 110), (250, 244, 232)
 R.CRF_FINAL = 23          # smaller file, so Telegram accepts it (limit 50 MB)
 
-# ---------------- rig (coordinates belong to wolf_desk.jpg, 756x1344)
-BASE = cv2.resize(cv2.imread(str(HERE / "wolf_desk.jpg")), (BW, BH)).astype(np.float32)
-YY, XX = np.mgrid[0:BH, 0:BW].astype(np.float32)
+# ---------------- locations: coordinates are on the picture resized to 756x1344
+# A new location = wolf_NAME.jpg/png + wolf_NAME.json (same keys as below) next to this file.
+SCENES = {
+    "wolf_desk": dict(eyes=[(325,475,21,16),(437,473,27,17)], brows=[(322,436),(437,431)],
+                      lip_x=[322,331,348,374,394,414,435,448], lip_y=[584,586,584,587,585,572,550,536]),
+    "wolf_city": dict(eyes=[(325,477,21,15),(436,476,27,16)], brows=[(321,440),(435,435)],
+                      lip_x=[322,331,347,370,389,405,423,436], lip_y=[584,586,583,587,586,578,566,556]),
+}
+# only this window (around the face) is ever changed, so the outline, hands and room stay perfectly still
+X0, X1, Y0, Y1 = 236, 540, 360, 710
+YY, XX = np.mgrid[Y0:Y1, X0:X1].astype(np.float32)
 
-def soft(mask, k):
-    return cv2.GaussianBlur(mask, (0, 0), k)
+def find_locations():
+    found = {}
+    for p in sorted(HERE.glob("wolf_*")):
+        if p.suffix.lower() not in (".jpg", ".jpeg", ".png"):
+            continue
+        side = p.with_suffix(".json")
+        cfg = json.loads(side.read_text(encoding="utf-8")) if side.exists() else SCENES.get(p.stem)
+        if cfg:
+            found[p.stem] = (p, cfg)
+    if not found:
+        sys.exit("No location picture found (wolf_desk.jpg / wolf_city.png).")
+    return found
 
-def poly(pts, blur=1.5):
-    m = np.zeros((BH, BW), np.float32)
-    cv2.fillPoly(m, [np.array(pts, np.int32)], 1.0)
-    return soft(m, blur)
+def pick_location():
+    locs = find_locations()
+    base = os.environ.get("REEL_HISTORY_DIR")
+    hist = Path(base) / "wolf_location.txt" if base else None
+    last = hist.read_text().strip() if hist and hist.exists() else ""
+    name = random.SystemRandom().choice([n for n in locs if n != last] or list(locs))
+    if hist:
+        hist.parent.mkdir(parents=True, exist_ok=True)
+        hist.write_text(name)
+    print("Location:", name)
+    return locs[name]
 
-PAWS = []
-for disp, pivot, sign in (
-    ([(122,240),(180,207),(250,210),(320,240),(385,300),(396,335),(354,350),(345,368),(300,362),(240,372),(188,362),(148,328),(128,288)], (176, 902), 1),
-    ([(452,385),(498,318),(560,283),(640,272),(735,264),(768,258),(806,262),(836,305),(832,385),(780,392),(700,414),(640,422),(578,448),(520,442),(452,418)], (503, 940), -1)):
-    pts = [(100 + x / 2, 780 + y / 2) for x, y in disp]
-    PAWS.append((poly(pts, 1.2), pivot, sign))
-hole = sum(p[0] for p in PAWS)
-HOLE = cv2.dilate((hole > .1).astype(np.uint8), np.ones((5, 5), np.uint8))
-CLEAN = cv2.inpaint(BASE.astype(np.uint8), HOLE, 7, cv2.INPAINT_TELEA).astype(np.float32)
-
-def _paint(pts, color, grain):
-    m = poly([(100 + x / 2, 780 + y / 2) for x, y in pts], .8) * HOLE
-    noise = cv2.GaussianBlur(np.random.RandomState(3).randn(BH, BW).astype(np.float32), (0, 0), .8) * grain
-    CLEAN[...] = CLEAN * (1 - m[..., None]) + (np.array(color, np.float32) + noise[..., None]) * m[..., None]
-
-_b = BASE.astype(np.uint8)
-_paint([(0,405),(175,318),(860,385),(725,475)], np.median(_b[990:1000, 300:330].reshape(-1,3), 0), 9)
-_paint([(12,385),(170,322),(488,328),(318,418)], np.percentile(_b[955:975, 120:190].reshape(-1,3), 80, 0), 5)
-
-_em = np.zeros((BH, BW), np.uint8)
-for _e in ((325,475,23,18), (437,473,29,19)):
-    cv2.ellipse(_em, _e[:2], _e[2:], 0, 0, 360, 255, -1)
-LIDS = cv2.GaussianBlur(cv2.inpaint(_b, _em, 9, cv2.INPAINT_TELEA), (0, 0), 1).astype(np.float32)
-LIDS += cv2.GaussianBlur(np.random.RandomState(5).randn(BH, BW).astype(np.float32), (0, 0), .7)[..., None] * 8
-
-LIP_X = [322, 331, 348, 374, 394, 414, 435, 448]
-LIP_Y = [584, 586, 584, 587, 585, 572, 550, 536]
-LIP = np.interp(XX[0], LIP_X, LIP_Y).astype(np.float32)[None, :].repeat(BH, 0)
-MW = np.clip((XX - 322) / 34, 0, 1) * np.clip((442 - XX) / 62, 0, 1)
-MW = MW * MW * (3 - 2 * MW)
-EYES = [(325, 475, 21, 16), (437, 473, 27, 17)]
-BROWS = [(322, 436), (437, 431)]
-HEAD = np.zeros((BH, BW), np.float32)
-cv2.ellipse(HEAD, (400, 452), (168, 182), 0, 0, 360, 1.0, -1)
-cv2.rectangle(HEAD, (262, 280), (560, 470), 1.0, -1)
-HEAD = soft(HEAD, 20)
+def load_location(path, cfg):
+    global BASE, LIDS, LIP, MW, EYES, BROWS, FACE, MOUTH
+    img = cv2.imread(str(path))
+    small = img.shape[1] < BW
+    img = cv2.resize(img, (BW, BH), interpolation=cv2.INTER_LANCZOS4)
+    if small:                                   # gentle sharpening for low resolution pictures
+        img = cv2.addWeighted(img, 1.35, cv2.GaussianBlur(img, (0, 0), 1.4), -.35, 0)
+    EYES, BROWS = cfg["eyes"], cfg["brows"]
+    lx, ly = cfg["lip_x"], cfg["lip_y"]
+    MOUTH = (lx[0], lx[-1], (lx[0] + lx[-1]) / 2 - 8)
+    LIP = np.interp(XX[0], lx, ly).astype(np.float32)[None, :].repeat(Y1 - Y0, 0)
+    m = np.clip((XX - lx[0]) / 34, 0, 1) * np.clip((lx[-1] - 6 - XX) / 62, 0, 1)
+    MW = m * m * (3 - 2 * m)
+    mask = np.zeros(img.shape[:2], np.uint8)
+    for (ex, ey, rx, ry) in EYES:
+        cv2.ellipse(mask, (ex, ey), (rx + 2, ry + 2), 0, 0, 360, 255, -1)
+    lids = cv2.GaussianBlur(cv2.inpaint(img, mask, 9, cv2.INPAINT_TELEA), (0, 0), 1).astype(np.float32)
+    lids += cv2.GaussianBlur(np.random.RandomState(5).randn(BH, BW).astype(np.float32), (0, 0), .7)[..., None] * 8
+    LIDS = lids[Y0:Y1, X0:X1]
+    BASE = img.astype(np.float32)
+    f = np.zeros(XX.shape, np.float32)
+    cv2.ellipse(f, (390 - X0, 510 - Y0), (92, 96), 0, 0, 360, 1.0, -1)
+    FACE = cv2.GaussianBlur(f, (0, 0), 16)
 
 def remap(img, mx, my):
     return cv2.remap(img, mx.astype(np.float32), my.astype(np.float32), cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT)
 
 def rig(s):
-    """s: mouth, round, blink, brow, worry, smile, rot, nod, dx, lift_l, lift_r, t"""
-    img = BASE.copy()
-    for (mask, pivot, sign), lift in zip(PAWS, (s["lift_l"], s["lift_r"])):
-        if lift > .01:
-            img = img * (1 - HOLE[..., None]) + CLEAN * HOLE[..., None]
-            break
-    for (mask, pivot, sign), lift in zip(PAWS, (s["lift_l"], s["lift_r"])):
-        if s["lift_l"] <= .01 and s["lift_r"] <= .01:
-            break
-        M = cv2.getRotationMatrix2D(pivot, sign * 17 * lift, 1 + .05 * lift)
-        M[1, 2] -= 24 * lift
-        M[0, 2] += sign * 10 * lift * math.sin(s["t"] * 5.5)
-        m = cv2.warpAffine(mask, M, (BW, BH))
-        paw = cv2.warpAffine(BASE, M, (BW, BH), borderMode=cv2.BORDER_REFLECT)
-        shadow = np.roll(soft(m, 9), int(8 + 26 * lift), 0) * .38 * min(lift * 3, 1)
-        img *= (1 - shadow)[..., None]
-        img = img * (1 - m[..., None]) + paw * m[..., None]
-    # brows
+    """s: mouth, round, blink, brow, worry, smile, rot, nod"""
     mx, my = XX.copy(), YY.copy()
     for i, (bx, by) in enumerate(BROWS):
         g = np.exp(-(((XX - bx) / 40) ** 2 + ((YY - by) / 19) ** 2))
         inner = np.clip((XX - bx) / 40 * (1 if i == 0 else -1), -1, 1)
-        my += g * (s["brow"] * 13 + s["worry"] * 11 * inner)
-    # smile lifts the mouth corner and cheeks
-    g = np.exp(-(((XX - 440) / 30) ** 2 + ((YY - 545) / 30) ** 2))
-    my += g * s["smile"] * 7
-    img = remap(img, mx, my)
-    # jaw
+        my += g * (s["brow"] * 9 + s["worry"] * 8 * inner)
+    g = np.exp(-(((XX - MOUTH[1] + 8) / 28) ** 2 + ((YY - 548) / 28) ** 2))
+    my += g * s["smile"] * 6
+    # a very small head move that fades out long before the outline
+    a = math.radians(s["rot"])
+    my += FACE * (-(XX - 390) * math.sin(a) - s["nod"])
+    mx += FACE * ((YY - 560) * math.sin(a))
+    img = remap(BASE, mx, my)
+    face = img
     op = s["mouth"]
     if op > .02:
         width = 1 - .25 * s["round"]
         mw = np.clip(MW * width + MW ** 3 * (1 - width), 0, 1)
-        d = op * 34 * mw
-        fade = np.clip((LIP + 105 - YY) / 70, 0, 1)
-        jaw = remap(img, XX, np.where(YY > LIP, YY - d * fade, YY))
+        d = op * 30 * mw
+        fade = np.clip((LIP + 82 - YY) / 55, 0, 1)
+        jaw = remap(face, XX - X0, np.where(YY > LIP, YY - d * fade, YY) - Y0)
         inside = np.clip(YY - LIP + .5, 0, 1) * np.clip(LIP + d - YY + .5, 0, 1) * np.clip(d / 2.5, 0, 1)
         depth = np.clip((YY - LIP) / np.maximum(d, 1), 0, 1)
         col = np.dstack([18 + 8 * depth, 14 + 6 * depth, 42 + 22 * depth]).astype(np.float32)
-        tongue = np.clip(1 - (((XX - 378) / 30) ** 2 + ((depth - 1.05) / .55) ** 2), 0, 1)[..., None]
-        col = col * (1 - tongue) + np.array([105, 95, 185], np.float32) * tongue
-        teeth = (np.clip((6 - (YY - LIP)) / 2, 0, 1) * np.clip(1 - np.abs(XX - 376) / 34, 0, 1) * np.clip((op - .25) * 4, 0, 1))[..., None]
-        col = col * (1 - teeth) + np.array([205, 222, 232], np.float32) * teeth
-        inside = soft(inside.astype(np.float32), .8)[..., None]
+        tongue = np.clip(1 - (((XX - MOUTH[2]) / 28) ** 2 + ((depth - 1.05) / .55) ** 2), 0, 1)[..., None]
+        col = col * (1 - tongue) + np.array([105, 95, 180], np.float32) * tongue
+        teeth = (np.clip((5 - (YY - LIP)) / 2, 0, 1) * np.clip(1 - np.abs(XX - MOUTH[2]) / 32, 0, 1)
+                 * np.clip((op - .25) * 4, 0, 1))[..., None]
+        col = col * (1 - teeth) + np.array([200, 216, 226], np.float32) * teeth
+        inside = cv2.GaussianBlur(inside.astype(np.float32), (0, 0), .8)[..., None]
         img = jaw * (1 - inside) + col * inside
-    # eyelids
     if s["blink"] > .03:
         for (ex, ey, rx, ry) in EYES:
             eye = np.clip((1.12 - np.sqrt(((XX - ex) / rx) ** 2 + ((YY - ey) / ry) ** 2)) * 7, 0, 1)
@@ -126,16 +125,9 @@ def rig(s):
             line = (np.clip(1 - np.abs(YY - edge) / 2.4, 0, 1) * np.clip((1 - np.abs(XX - ex) / (rx * 1.05)) * 4, 0, 1)
                     * min(s["blink"] * 1.5, 1))[..., None]
             img = img * (1 - line) + np.array([26, 34, 50], np.float32) * line
-    # head motion + breathing
-    a = math.radians(s["rot"])
-    px, py = 392, 650
-    rx = px + (XX - px) * math.cos(a) + (YY - py) * math.sin(a) - s["dx"]
-    ry = py - (XX - px) * math.sin(a) + (YY - py) * math.cos(a) - s["nod"]
-    mx = XX + HEAD * (rx - XX)
-    my = YY + HEAD * (ry - YY)
-    chest = np.exp(-(((XX - 390) / 170) ** 2 + ((YY - 730) / 110) ** 2))
-    my += chest * 3.0 * math.sin(s["t"] * 1.7)
-    return np.clip(remap(img, mx, my), 0, 255).astype(np.uint8)
+    out = BASE.copy()
+    out[Y0:Y1, X0:X1] = img
+    return np.clip(out, 0, 255).astype(np.uint8)
 
 # ---------------- text overlays
 def font(size, weight="Black"):
@@ -189,6 +181,125 @@ def sticker(canvas, label, x, y, age, size=64, tilt=0):
     im = im.resize((max(1, int(tw * k)), max(1, int(th * k)))).rotate(tilt + 2 * math.sin(age * 2.5), expand=True, resample=Image.BICUBIC)
     canvas.alpha_composite(im, (int(x - im.width / 2), int(y - im.height / 2 + 6 * math.sin(age * 3))))
 
+# ---------------- professional icons (drawn as vectors, no emoji fonts needed)
+ICON_WORDS = {
+    "bulb": ("ایده", "فکر", "خلاق", "راه حل", "نکته", "الهام"), "money": ("پول", "درآمد", "ثروت", "سود", "هزینه", "فروش", "دلار", "تومان"),
+    "heart": ("عشق", "دل", "محبت", "احساس", "مهربان", "قلب"), "target": ("هدف", "تمرکز", "مقصد"),
+    "clock": ("زمان", "وقت", "ساعت", "دقیقه", "فردا", "امروز", "صبر"), "book": ("کتاب", "یاد", "آموزش", "مطالعه", "درس"),
+    "growth": ("رشد", "پیشرفت", "افزایش", "موفق", "نتیجه"), "fire": ("انگیزه", "اشتیاق", "شور", "استمرار", "پشتکار"),
+    "trophy": ("برنده", "پیروز", "قهرمان", "جایزه", "افتخار"), "warning": ("خطر", "اشتباه", "مراقب", "هرگز", "مشکل", "ترس"),
+    "people": ("آدم", "مردم", "تیم", "دوست", "مشتری", "انسان", "رابطه"), "key": ("کلید", "راز", "رمز"),
+    "ear": ("شنیدن", "بشنو", "گوش", "شنونده"), "chat": ("حرف", "صحبت", "گفت", "بگو", "کلام", "نام"),
+    "rocket": ("شروع", "پرواز", "سریع", "اقدام"), "star": ("ارزش", "مهم", "بهترین", "خاص", "طلایی"),
+}
+_ICON_CACHE = {}
+
+def icons_in(word):
+    w = R.norm(word).strip("،.؟!؛:«»()")
+    for kind, keys in ICON_WORDS.items():
+        for k in keys:
+            k = R.norm(k)
+            if w == k or (len(k) > 2 and w.startswith(k) and w[len(k):].strip(ZWJ) in
+                          ("ها", "های", "ی", "ان", "ش", "ت", "م", "تر", "ترین", "یت", "مند")):
+                return kind
+    return None
+
+def icon_image(kind):
+    if kind in _ICON_CACHE:
+        return _ICON_CACHE[kind]
+    im = Image.new("RGBA", (800, 800), (0, 0, 0, 0))
+    d = ImageDraw.Draw(im)
+    g, c, k = GOLD + (255,), CREAM + (255,), (22, 15, 10, 255)
+    d.ellipse([20, 20, 780, 780], fill=(20, 13, 8, 232), outline=g, width=26)
+    d.ellipse([66, 66, 734, 734], outline=(243, 205, 110, 90), width=6)
+    L = lambda pts, col=c, w=44: (d.line(pts, fill=col, width=w, joint="curve"),
+                                  [d.ellipse([x - w/2, y - w/2, x + w/2, y + w/2], fill=col) for x, y in (pts[0], pts[-1])])
+    P = lambda pts, col=c: d.polygon(pts, fill=col)
+    E = lambda x, y, r, col=c: d.ellipse([x - r, y - r, x + r, y + r], fill=col)
+    if kind == "bulb":
+        E(400, 340, 160, g); d.rounded_rectangle([330, 470, 470, 590], 30, fill=c); L([(350, 640), (450, 640)])
+        for a, b in (((400, 110), (400, 140)), ((175, 200), (210, 225)), ((625, 200), (590, 225))): L([a, b], g, 28)
+    elif kind == "money":
+        E(400, 400, 220, g); d.text((400, 392), "$", font=font(330), anchor="mm", fill=k)
+    elif kind == "heart":
+        col = (232, 90, 90, 255); E(320, 340, 110, col); E(480, 340, 110, col); P([(218, 385), (582, 385), (400, 600)], col)
+    elif kind == "target":
+        for r, col in ((230, c), (170, k), (115, g), (55, k)): E(390, 410, r, col)
+        E(390, 410, 24, c); L([(390, 410), (590, 210)], (232, 90, 90, 255), 38)
+    elif kind == "clock":
+        E(400, 400, 230, c); E(400, 400, 190, k); L([(400, 400), (400, 260)]); L([(400, 400), (505, 450)], g)
+    elif kind == "book":
+        P([(390, 260), (170, 215), (170, 545), (390, 600)]); P([(410, 260), (630, 215), (630, 545), (410, 600)], g)
+    elif kind == "growth":
+        for i, h in enumerate((130, 220, 320)): d.rounded_rectangle([200 + i*150, 600 - h, 300 + i*150, 600], 18, fill=(c, c, g)[i])
+        L([(200, 360), (550, 185)], g, 36); P([(510, 140), (625, 150), (555, 250)], g)
+    elif kind == "fire":
+        P([(400, 140), (545, 340), (585, 470), (530, 590), (400, 640), (270, 590), (215, 470), (265, 340), (330, 390)], (240, 130, 50, 255))
+        P([(405, 360), (490, 500), (460, 590), (400, 615), (340, 590), (310, 505)], g)
+    elif kind == "trophy":
+        d.pieslice([250, 40, 550, 500], 0, 180, fill=g); d.rectangle([250, 210, 550, 272], fill=g)
+        d.arc([170, 230, 320, 400], 80, 270, fill=g, width=34); d.arc([480, 230, 630, 400], 270, 100, fill=g, width=34)
+        d.rectangle([370, 490, 430, 570], fill=c); d.rounded_rectangle([290, 565, 510, 625], 18, fill=c)
+    elif kind == "warning":
+        P([(400, 150), (650, 590), (150, 590)], g); L([(400, 310), (400, 450)], k, 52); E(400, 525, 30, k)
+    elif kind == "people":
+        for x, y, r, col in ((250, 340, 62, g), (550, 340, 62, g), (400, 300, 82, c)):
+            E(x, y, r, col); d.pieslice([x - r*1.6, y + r*1.15, x + r*1.6, y + r*4.3], 180, 360, fill=col)
+    elif kind == "key":
+        E(290, 330, 130, g); E(290, 330, 52, k); L([(370, 405), (590, 610)], g, 62); L([(500, 530), (565, 465)], g, 46); L([(580, 605), (640, 545)], g, 46)
+    elif kind == "ear":
+        d.arc([230, 150, 540, 500], 150, 40, fill=c, width=56); L([(515, 405), (430, 500), (420, 585), (350, 630), (290, 585)], c, 56)
+        d.arc([320, 245, 450, 400], 160, 20, fill=g, width=38)
+    elif kind == "chat":
+        d.rounded_rectangle([170, 205, 630, 525], 90, fill=c); P([(270, 500), (245, 645), (400, 515)])
+        for x in (290, 400, 510): E(x, 365, 34, k)
+    elif kind == "rocket":
+        P([(400, 130), (500, 290), (500, 520), (300, 520), (300, 290)]); E(400, 320, 52, k)
+        P([(300, 400), (205, 560), (300, 520)], g); P([(500, 400), (595, 560), (500, 520)], g); P([(340, 540), (460, 540), (400, 665)], (240, 130, 50, 255))
+    elif kind in ("question", "exclaim"):
+        d.text((400, 395), "؟" if kind == "question" else "!", font=font(470), anchor="mm", fill=g)
+    elif kind == "laugh":
+        E(400, 400, 220, g)
+        for x in (320, 480): d.arc([x - 55, 300, x + 55, 390], 190, 350, fill=k, width=30)
+        d.pieslice([275, 330, 525, 560], 0, 180, fill=k)
+    elif kind == "bookmark":
+        P([(270, 180), (530, 180), (530, 630), (400, 525), (270, 630)], g)
+    elif kind == "send":
+        P([(165, 390), (640, 175), (485, 635), (380, 470)]); L([(380, 470), (625, 190)], k, 22)
+    elif kind == "follow":
+        E(350, 300, 92); d.pieslice([200, 420, 500, 800], 180, 360, fill=c); L([(560, 290), (560, 430)], g); L([(490, 360), (630, 360)], g)
+    else:
+        P([(400 + (235 if i % 2 == 0 else 100) * math.sin(i * math.pi / 5),
+            410 - (235 if i % 2 == 0 else 100) * math.cos(i * math.pi / 5)) for i in range(10)], g)
+    _ICON_CACHE[kind] = im
+    return im
+
+def show_icon(canvas, kind, x, y, age, life=1.9, size=210):
+    if not 0 <= age < life:
+        return
+    k = max(.05, back(age / .38)) * min(1, (life - age) / .25)
+    n = max(2, int(size * k))
+    y += 9 * math.sin(age * 3.2)
+    fx = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
+    d = ImageDraw.Draw(fx)
+    if age < .6:
+        r = size * (.45 + age * 1.1); a = int(255 * (1 - age / .6))
+        d.ellipse([x - r, y - r, x + r, y + r], outline=GOLD + (a,), width=6)
+        for i in range(8):
+            u = i * math.pi / 4
+            d.line([x + r * math.cos(u), y + r * math.sin(u), x + (r + 26) * math.cos(u), y + (r + 26) * math.sin(u)], fill=CREAM + (a,), width=7)
+    d.ellipse([x - n*.5, y - n*.5 + 14, x + n*.5, y + n*.5 + 14], fill=(0, 0, 0, 80))
+    canvas.alpha_composite(fx)
+    im = icon_image(kind).resize((n, n), Image.LANCZOS).rotate(7 * math.sin(age * 4) * max(0, 1 - age), resample=Image.BICUBIC)
+    canvas.alpha_composite(im, (int(x - n / 2), int(y - n / 2)))
+
+def pulse(t, at, rise=.22, hold=.55, fall=.45):
+    u = t - at
+    if u < 0 or u > rise + hold + fall:
+        return 0.0
+    v = u / rise if u < rise else (1.0 if u < rise + hold else 1 - (u - rise - hold) / fall)
+    return v * v * (3 - 2 * v)
+
 # ---------------- acting
 EMO = {  # brow(- = up), worry, smile, eyelid, head tilt
     "happy": (-.25, 0, .8, .12, 1.6), "laugh": (-.45, 0, 1.0, .55, 2.6), "shock": (-1.0, 0, 0, 0, -1.0),
@@ -228,6 +339,7 @@ def mouth_track(wav, n):
     return amp, rnd
 
 async def build(story, d, dst):
+    load_location(*pick_location())
     scenes = story["scenes"]
     await R.prepare_voice([s["say"] for s in scenes])
     audio, lines, t0 = [], [], 0.0
@@ -254,12 +366,35 @@ async def build(story, d, dst):
         blinks.append(t); t += rng.uniform(2.2, 4.6)
     dust = [(rng.uniform(0, W), rng.uniform(0, H), rng.uniform(1.5, 4), rng.uniform(8, 30)) for _ in range(38)]
     yy, xx = np.mgrid[0:H, 0:W].astype(np.float32)
-    vig = (1 - .42 * np.clip(np.sqrt(((xx - W/2) / W) ** 2 + ((yy - H*.45) / H) ** 2) * 1.9 - .45, 0, 1))[..., None]
+    vig = (1 - .24 * np.clip(np.sqrt(((xx - W/2) / W) ** 2 + ((yy - H*.45) / H) ** 2) * 1.9 - .45, 0, 1))[..., None]
+
+    # word timing -> icons, zoom punches and light accents
+    events = [(.05, "impact", .7)]
+    icon_events, punches, last_icon = [], [], -9.0
+    for L in lines:
+        if not L["words"] or scenes[L["scene"]]["layout"] == "outro":
+            continue
+        weights = np.cumsum([len(w) + 1 for w in L["words"]])
+        keys = [R.norm(k["word"]) for k in scenes[L["scene"]].get("keys", [])]
+        span = max(L["vb"] - L["va"], .2)
+        for i, w in enumerate(L["words"]):
+            at = L["va"] + span * (weights[i] - len(w) - 1) / weights[-1]
+            kind = icons_in(w)
+            important = kind or any(k and k in R.norm(w) for k in keys)
+            if important and (not punches or at - punches[-1] > 1.6):
+                punches.append(at)
+            if kind and at - last_icon > 2.1:
+                icon_events.append((at, kind)); last_icon = at
+        mood = {"shock": "exclaim", "think": "question", "laugh": "laugh"}.get(L["emo"])
+        if mood and all(abs(L["va"] - a) > 2.0 for a, _ in icon_events):
+            icon_events.append((L["va"], mood)); last_icon = max(last_icon, L["va"])
+    events += [(max(a, 0), "pop", .7) for a, _ in icon_events]
+    radial = np.clip(1 - np.sqrt(((xx - W * .5) / (W * .62)) ** 2 + ((yy - H * .44) / (H * .36)) ** 2), 0, 1)[..., None]
+    lesson = R.strip_marks(scenes[-1]["d"].get("lesson") or "")
 
     frames = d / "frames"
     frames.mkdir()
-    st = dict(brow=0, worry=0, smile=0, lid=0, rot=0, lift_l=0, lift_r=0)
-    events = [(.05, "impact", .7)]
+    st = dict(brow=0, worry=0, smile=0, lid=0, rot=0)
     cur, shot_prev = 0, -1
     for f in range(n):
         t = f / FPS
@@ -270,33 +405,37 @@ async def build(story, d, dst):
         brow, worry, smile, lid, tilt = EMO[L["emo"]]
         local = t - L["a"]
         talking = L["va"] <= t <= L["vb"]
-        # gestures: alternate right / left / both hands, rest between
-        g = L["j"] % 4
-        env = 1.0 if (talking and local > .25 and t < L["vb"] - .35) else 0.0
-        beat = .78 + .22 * math.sin(t * 6.3)
-        want_l = env * beat * (1 if g in (1, 2) else 0) * (.6 if L["emo"] == "sad" else 1)
-        want_r = env * beat * (1 if g in (0, 2) else 0) * (.6 if L["emo"] == "sad" else 1)
         for key, goal, k in (("brow", brow, .14), ("worry", worry, .12), ("smile", smile, .12), ("lid", lid, .15),
-                             ("rot", tilt, .07), ("lift_l", want_l, .13), ("lift_r", want_r, .13)):
+                             ("rot", tilt * .45, .07)):
             st[key] += (goal - st[key]) * k
         blink = max([1 - abs(t - b - .09) / .1 for b in blinks] + [0])
-        chuckle = math.sin(t * 19) * 4 if (L["emo"] == "laugh" and local < 1.2) else 0
+        chuckle = math.sin(t * 19) * 1.6 if (L["emo"] == "laugh" and local < 1.2) else 0
         frame = rig(dict(mouth=float(amp[f]), round=float(rnd_m[f]), blink=max(st["lid"], min(blink, 1)),
                          brow=st["brow"] - .25 * float(amp[f]), worry=st["worry"], smile=st["smile"],
-                         rot=st["rot"] + 1.1 * math.sin(t * 1.3), nod=5 * float(amp[f]) + 2 * math.sin(t * 2.1) + chuckle,
-                         dx=4 * math.sin(t * .8), lift_l=st["lift_l"], lift_r=st["lift_r"], t=t))
+                         rot=st["rot"] + .35 * math.sin(t * 1.3), nod=2.2 * float(amp[f]) + .7 * math.sin(t * 2.1) + chuckle))
         # virtual camera: wide / medium / close, cut on each sentence, slow push
         shot = 0 if si == 0 and L["j"] == 0 else (2 if L["emo"] in ("shock", "sad", "laugh") else (0, 1, 0, 2)[L["j"] % 4])
         if shot != shot_prev:
             events.append((max(t - .1, 0), "whoosh", .45)); shot_prev = shot
         z, cx, cy = ((1.02, 378, 672), (1.2, 385, 640), (1.45, 390, 540))[shot]
         z += .045 * min(local / max(L["b"] - L["a"], 1), 1)
+        punch = max([pulse(t, a - .08) for a in punches] + [0])      # zoom in and out on key words
+        z *= 1 + .085 * punch
         cw, ch = BW / z, BH / z
-        jolt = 9 * math.sin(local * 50) * max(0, 1 - local / .35) if L["emo"] == "shock" else 0
+        jolt = 5 * math.sin(local * 50) * max(0, 1 - local / .35) if L["emo"] == "shock" else 0
         x0 = min(max(cx - cw / 2 + jolt, 0), BW - cw); y0 = min(max(cy - ch / 2, 0), BH - ch)
         M = np.float32([[W / cw, 0, -x0 * W / cw], [0, H / ch, -y0 * H / ch]])
         out = cv2.warpAffine(frame, M, (W, H), flags=cv2.INTER_CUBIC)
-        out = (out * vig).astype(np.uint8)
+        light = out.astype(np.float32) * vig
+        if punch > .01:                                  # spotlight on the important moment
+            light *= 1 - .20 * punch * (1 - radial)
+            light += radial * punch * np.array([8, 20, 34], np.float32)
+        if L["emo"] == "sad":
+            light *= np.array([1.0, .93, .86], np.float32)
+        elif L["emo"] == "shock" and local < .2:
+            light += 55 * (1 - local / .2)
+        light *= min(1, .25 + t / .5)                    # fade in
+        out = np.clip(light, 0, 255).astype(np.uint8)
 
         im = Image.fromarray(cv2.cvtColor(out, cv2.COLOR_BGR2RGB)).convert("RGBA")
         over = Image.new("RGBA", (W, H), (0, 0, 0, 0))
@@ -306,18 +445,26 @@ async def build(story, d, dst):
             dr.ellipse([xx_ - r, yy_ - r, xx_ + r, yy_ + r], fill=(255, 215, 140, 70))
         dr.rounded_rectangle([60, 70, 60 + 960 * t / total, 80], 5, fill=GOLD)
         hook = sc["layout"] == "hook"
-        title = story["hook"] if hook else (R.strip_marks(sc.get("title", "")) or "درس امروز")
-        if hook or t - sc["_a"] < 3.2:
+        outro = sc["layout"] == "outro"
+        title = story["hook"] if hook else "درس امروز" if outro else R.strip_marks(sc.get("title", ""))
+        title = title or "نکته"
+        if hook or outro or t - sc["_a"] < 3.2:
             draw_words(dr, R.fix_persian(R.strip_marks(title)).split(), -1, 230, 66 if hook else 54, pill=True)
         im.alpha_composite(over)
-        if not hook:
-            for k, key in enumerate(sc.get("keys", [])[:2]):
-                at = sc["_a"] + (.5 + k * .45) * (sc["_b"] - sc["_a"]) * .7
-                if 0 <= t - at < 2.0:
-                    sticker(im, R.strip_marks(key["word"]), (250, 830)[(si + k) % 2], 430, t - at, tilt=(-7, 7)[(si + k) % 2])
-        mark = {"shock": "!", "think": "؟", "laugh": "ها ها!"}.get(L["emo"])
-        if mark and local < 1.4 and not hook:
-            sticker(im, mark, 880, 620, local, 90, -10)
+        for k, (at, kind) in enumerate(icon_events):
+            show_icon(im, kind, (185, 895)[k % 2], 455, t - at)
+        if outro:
+            age = t - sc["_a"]
+            if lesson and age > .2:
+                card = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+                draw_words(ImageDraw.Draw(card), R.fix_persian(lesson).split(), -1, 440, 52, pill=True)
+                im.alpha_composite(card)
+            for k, (kind, label) in enumerate((("follow", "فالو کن"), ("bookmark", "ذخیره کن"), ("send", "بفرست"))):
+                a_ = age - .5 - k * .35
+                if a_ >= 0:
+                    x = 850 - k * 310
+                    show_icon(im, kind, x, 1225, a_, life=99, size=150)
+                    sticker(im, label, x, 1335, a_, 40)
         over = Image.new("RGBA", (W, H), (0, 0, 0, 0))
         dr = ImageDraw.Draw(over)
         words = L["words"]
@@ -330,7 +477,7 @@ async def build(story, d, dst):
         dr.text((W / 2, 1840), "آقای استمرار", font=font(34, "Bold"), anchor="mm", direction="rtl", language="fa",
                 fill=(243, 205, 110, 190))
         im.alpha_composite(over)
-        im.convert("RGB").save(frames / f"{f:06d}.jpg", quality=92)
+        im.convert("RGB").save(frames / f"{f:06d}.jpg", quality=93)
 
     sfx, bed = d / "sfx.wav", R.pick_music(story["hook"])
     music = bed is not None
