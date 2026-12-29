@@ -11,8 +11,6 @@ except ImportError:
     from PIL import Image, ImageDraw, ImageFont
 import make_reel as R
 
-os.environ.setdefault("GEMINI_TTS_STYLE")
-
 HERE = Path(__file__).resolve().parent
 FPS, W, H, BW, BH = R.FPS, 1080, 1920, 756, 1344
 ZWJ = "\u200c"
