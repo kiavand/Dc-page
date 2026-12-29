@@ -697,7 +697,7 @@ def build():
 
         try:
             result = subprocess.run(
-                [sys.executable, "make_reel.py", str(job), str(out)],
+                [sys.executable, "make_wolf.py", str(job), str(out)],
                 capture_output=True, text=True, timeout=3000, env=env)
 
             log = (result.stdout or "") + "\n" + (result.stderr or "")
